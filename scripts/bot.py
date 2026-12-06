@@ -2560,9 +2560,37 @@ async def answer_in_ai_thread(
         f"Use Discord markdown and keep answers focused."
     )
     search_results = []
+    history = conv_store.get_recent_messages(thread.id, limit=40) or []
     if mode == "search" and web_search:
+        query = prompt
+        if history:
+            # follow-ups ("and when is the next one?") need the earlier topic
+            try:
+                recent = "\n".join(
+                    f"{m['role']}: {str(m['content'])[:300]}" for m in history[-4:]
+                )
+                rq = await chat_completion(
+                    [
+                        {
+                            "role": "system",
+                            "content": "Rewrite the user's last message as one short, "
+                            "standalone web search query, using the conversation for "
+                            "context. Reply with the query only.",
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Conversation:\n{recent}\n\nLast message: {prompt}",
+                        },
+                    ],
+                    temperature=0.0,
+                    max_tokens=40,
+                )
+                query = (rq["choices"][0]["message"]["content"] or prompt).strip().strip('"')[:200]
+                logger.info(f"Search query rewritten: {query!r}")
+            except Exception as e:
+                logger.warning(f"Query rewrite failed, using the message: {e}")
         try:
-            search_results = await web_search.search(prompt, num_results=6)
+            search_results = await web_search.search(query, num_results=6)
         except Exception as e:
             logger.warning(f"Web search failed: {e}")
         if search_results:
@@ -2580,7 +2608,6 @@ async def answer_in_ai_thread(
     if extra_system:
         system += "\n\n" + extra_system
 
-    history = conv_store.get_recent_messages(thread.id, limit=40) or []
     user_content = (
         [{"type": "text", "text": prompt}] + images if images else prompt
     )

@@ -254,7 +254,8 @@ async def test_search(kees):
     check("search answer cites sources inline", "[1]" in text)
     check("search sends a sources embed with real links", "[embed]" in text and "http" in text)
     check("search answer is on topic", "godot" in text)
-    check("search follow-up answered in the same post", len(out) > first and "godot" in joined(out[first:]) or "4." in joined(out[first:]))
+    follow = joined(out[first:])
+    check("search follow-up keeps the topic (sources about Godot)", "godot" in follow and "[embed]" in follow)
     check("search post answered once (starter not doubled)", sum(1 for w, t in out[:first] if "[embed]" not in t and t.strip()) >= 1 and first <= 4)
 
 
