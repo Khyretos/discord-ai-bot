@@ -423,6 +423,9 @@ async def web_images(web, query: str, must: str = "", n: int = 6) -> List[dict]:
     return out
 
 
+_NO_PICS = re.compile(r"[^\n.]*\b(?:do(?:es)? not|don't|doesn't|no)\b[^\n.]*\b(?:pictures?|images?|screenshots?)\b[^\n.]*\.\s*(?:However,\s*)?", re.I)
+
+
 def image_pages(title: str, images: List[dict]) -> List[discord.Embed]:
     out = []
     for i, r in enumerate(images, 1):
@@ -504,15 +507,21 @@ async def run_web(thread, status, step, question: str, q: dict, reason: str, cha
     if years or asks_remake(question):
         must = "|".join([str(y) for y in years] + (["remake", "remaster"] if asks_remake(question) else []))
     tasks.append(web_images(web, f"{name} {topic}".strip(), must=must, n=6))
+    tasks.append(web_images(web, f"{name} box art cover", must=must, n=1))
     res = await asyncio.gather(*tasks, return_exceptions=True)
     results = res[0] if isinstance(res[0], list) else []
     info = res[1] if isinstance(res[1], dict) else {"title": name}
     images = res[2] if isinstance(res[2], list) else []
+    covers = res[3] if isinstance(res[3], list) else []
+    tag = " ".join([str(y) for y in sorted(years) if str(y) not in info["title"]]
+                   + (["remake"] if asks_remake(question) and "remake" not in info["title"].lower() else []))
+    if tag:
+        info["title"] = f"{info['title']} ({tag})"
     if must:
         # Drop pages that are clearly about the original when a newer version is asked.
         keep = [r for r in results if re.search(must, r["title"] + " " + r["link"], re.I)]
         results = keep or results
-    cover = images[0]["img"] if images else ""
+    cover = (covers or images or [{}])[0].get("img", "")
 
     pager = Pager(web_overview_page(info, reason, cover))
     pager.pages = [working_page({"title": info["title"], "cover": cover})] + image_pages(info["title"], images)
@@ -532,9 +541,14 @@ async def run_web(thread, status, step, question: str, q: dict, reason: str, cha
         try:
             r = await chat([
                 {"role": "system", "content": WEB_ANSWER_PROMPT},
-                {"role": "user", "content": f"Game: {info['title']}\nQuestion: {question}\n\nSources:\n" + "\n\n".join(ctx)},
+                {"role": "user", "content": f"Game: {info['title']}\nQuestion: {question}\n"
+                                             f"({len(images)} pictures are already shown on the next pages.)\n\nSources:\n" + "\n\n".join(ctx)},
             ], max_tokens=700, temperature=0.3)
             answer = r["choices"][0]["message"]["content"].strip()
+            if images:
+                answer = _NO_PICS.sub("", answer).strip()
+                answer = re.sub(r"(^|\n)([a-z])", lambda m: m.group(1) + m.group(2).upper(), answer)
+                answer += f"\n\n🖼️ {len(images)} pictures from the guides are on the next pages (▶)."
         except Exception as e:
             logger.warning(f"gamefaq: web answer failed: {e}")
     if not answer:
@@ -651,7 +665,8 @@ Answer in the language of the question."""
 
 WEB_ANSWER_PROMPT = ANSWER_PROMPT + """
 This game is NOT in our own bible: everything comes from the web sources. Start with one short line saying so.
-Only use sources about the exact version asked for (e.g. the 2026 remake, not the 1998 original) and say when they disagree."""
+Only use sources about the exact version asked for (e.g. the 2026 remake, not the 1998 original) and say when they disagree.
+Pictures from an image search are already shown on the next pages (▶): never say there are no pictures, point to them instead."""
 
 
 async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitable[dict]], web) -> None:
