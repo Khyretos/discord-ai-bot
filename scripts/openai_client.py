@@ -9,8 +9,16 @@ logger = logging.getLogger(__name__)
 
 
 class OpenAIClient:
-    def __init__(self, api_base: str, api_key: str, model: str, timeout: int = 120):
+    def __init__(
+        self,
+        api_base: str,
+        api_key: str,
+        model: str,
+        timeout: int = 120,
+        disable_thinking: bool = True,
+    ):
         self.api_base = api_base.rstrip("/")
+        self.disable_thinking = disable_thinking
         self.api_key = api_key
         self.model = model
         self.timeout = aiohttp.ClientTimeout(total=timeout)
@@ -47,6 +55,10 @@ class OpenAIClient:
             "max_tokens": max_tokens,
             **kwargs,
         }
+        # Qwen3-style models think by default; OVMS takes this switch through
+        # chat_template_kwargs. Callers can still override it per request.
+        if self.disable_thinking and "chat_template_kwargs" not in kwargs:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
 
         logger.debug(f"OpenAI request to {url}:\n{json.dumps(payload, indent=2)}")
 

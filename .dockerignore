@@ -1,0 +1,16 @@
+.git
+.worktrees
+.venv
+.vscode
+.mypy_cache
+.env
+scripts/.env
+scripts/models
+scripts/nltk_data
+scripts/databases
+scripts/__pycache__
+scripts/bot.log*
+models
+*.png
+*.db
+docs

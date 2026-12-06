@@ -1,0 +1,47 @@
+# Example for kireserver: ~/Docker/Bots/discord-ai-bot/docker-compose.yml
+# with the repo checked out in ./src and secrets in ./.env (chmod 600).
+services:
+  discord-ai-bot:
+    build:
+      context: ./src
+      args:
+        WITH_ML: "0"
+    image: kompas/discord-ai-bot:local
+    container_name: discord-ai-bot
+    restart: unless-stopped
+    env_file: .env            # DISCORD_TOKEN, OPENAI_API_KEY
+    environment:
+      OPENAI_API_BASE: https://ovms.kreative-kompas.com/v3
+      OPENAI_MODEL: Coder
+      LLM_MAX_INPUT_TOKENS: "32000"
+      LLM_MAX_CONCURRENT: "2"
+      SEARCH_PROVIDER: searxng
+      SEARCH_API_BASE: http://searxng:8080
+      FORUM_CHANNEL_ID: ""        # 🎭│ai-roleplay forum
+      AI_CHAT_CHANNEL_ID: ""      # 💬│ai-chat
+      AI_SEARCH_CHANNEL_ID: ""    # 🔎│ai-search
+      AI_DOCS_CHANNEL_ID: ""      # 📄│ai-docs
+      FEATURE_IMAGE: "false"
+      FEATURE_TTS: "false"
+      ENABLE_EMBEDDER: "false"
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    volumes:
+      - ./data:/data
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 1g               # 4g with WITH_ML=1
+    cpus: 1.0
+    pids_limit: 128
+    logging:
+      driver: json-file
+      options: {max-size: 10m, max-file: "3"}
+    networks: [default, searxng]
+
+networks:
+  searxng:
+    external: true
+    name: searxng-docker_searxng

@@ -16,7 +16,6 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # Full paths to the bot and UI scripts
 BOT_SCRIPT = os.path.join(BASE_DIR, "bot.py")
 UI_SCRIPT = os.path.join(BASE_DIR, "settings_ui.py")
-4355322
 
 # Optional: Set to True to auto‑restart the bot if it crashes
 AUTO_RESTART_BOT = True
@@ -33,4 +32,4 @@ def signal_handler(sig, frame):
     for proc in processes:
         if proc.poll() is None:  # still running
             proc.terminate()
-    sys.exit(0)j
+    sys.exit(0)

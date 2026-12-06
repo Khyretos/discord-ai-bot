@@ -1,0 +1,14 @@
+# Optional extras (build with --build-arg WITH_ML=1). Only needed for
+# ENABLE_EMBEDDER, ENABLE_RERANKER, CLASSIFIER_ENABLED, ENABLE_EMOTION,
+# ACTION_DETECTOR_ENABLED and the gradio settings UI.
+--extra-index-url https://download.pytorch.org/whl/cpu
+numpy==2.4.2
+chromadb==1.5.2
+sentence-transformers==5.2.3
+transformers==5.2.0
+torch==2.10.0
+nltk==3.9.3
+sentencepiece==0.2.1
+protobuf==6.33.5
+PyYAML==6.0.3
+gradio==6.8.0
