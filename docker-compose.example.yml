@@ -17,10 +17,8 @@ services:
       LLM_MAX_CONCURRENT: "2"
       SEARCH_PROVIDER: searxng
       SEARCH_API_BASE: http://searxng:8080
-      FORUM_CHANNEL_ID: ""        # 🎭│ai-roleplay forum
+      FORUM_CHANNEL_ID: ""        # 🧵│ai-threads forum (tags: search, docs, role-play, conversation, question, image)
       AI_CHAT_CHANNEL_ID: ""      # 💬│ai-chat
-      AI_SEARCH_CHANNEL_ID: ""    # 🔎│ai-search
-      AI_DOCS_CHANNEL_ID: ""      # 📄│ai-docs
       FEATURE_IMAGE: "false"
       FEATURE_TTS: "false"
       ENABLE_EMBEDDER: "false"

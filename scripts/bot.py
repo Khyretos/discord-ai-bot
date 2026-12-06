@@ -147,10 +147,9 @@ FEATURE_IMAGE = env_flag("FEATURE_IMAGE", False)
 FEATURE_TTS = env_flag("FEATURE_TTS", False)
 ENABLE_EMOTION = env_flag("ENABLE_EMOTION", False)
 
-# Text channels of the AI CHAT category (each message there opens a thread)
+# General chat text channel (each message opens a thread). Search, docs
+# and roleplay are tags in the AI threads forum (FORUM_CHANNEL_ID).
 AI_CHAT_CHANNEL_ID = env_id("AI_CHAT_CHANNEL_ID")
-AI_SEARCH_CHANNEL_ID = env_id("AI_SEARCH_CHANNEL_ID")
-AI_DOCS_CHANNEL_ID = env_id("AI_DOCS_CHANNEL_ID")
 
 # Model limits. The OVMS guard refuses requests above ~98k tokens.
 LLM_MAX_INPUT_TOKENS = int(os.getenv("LLM_MAX_INPUT_TOKENS", "32000"))
@@ -2391,17 +2390,13 @@ async def summarize_documents(file_infos: List[Dict]) -> str:
 # ai-chat, ai-search and ai-docs are plain text channels: each top-level
 # message opens a thread, and the thread holds that conversation.
 
-CHANNEL_MODES = {}  # channel id -> "chat" | "search" | "docs"
+CHANNEL_MODES = {}  # channel id -> "chat" (search and docs are forum tags)
 
 
 def build_channel_modes():
     CHANNEL_MODES.clear()
     if FEATURE_CHAT and AI_CHAT_CHANNEL_ID:
         CHANNEL_MODES[AI_CHAT_CHANNEL_ID] = "chat"
-    if FEATURE_SEARCH and AI_SEARCH_CHANNEL_ID:
-        CHANNEL_MODES[AI_SEARCH_CHANNEL_ID] = "search"
-    if FEATURE_DOCS and AI_DOCS_CHANNEL_ID:
-        CHANNEL_MODES[AI_DOCS_CHANNEL_ID] = "docs"
 
 
 def log_feature_flags():
@@ -2520,17 +2515,13 @@ async def route_ai_channel_message(message: discord.Message) -> bool:
     thread = channel
     try:
         if is_starter:
-            prefix = {"chat": "💬", "search": "🔎", "docs": "📄"}[mode]
             name_src = message.content or (
                 message.attachments[0].filename if message.attachments else ""
             )
             thread = await message.create_thread(
-                name=thread_title(prefix, name_src), auto_archive_duration=1440
+                name=thread_title("💬", name_src), auto_archive_duration=1440
             )
-        if mode == "docs":
-            await handle_docs_message(message, thread, is_starter)
-        else:
-            await answer_in_ai_thread(message, thread, mode)
+        await answer_in_ai_thread(message, thread, mode)
     except Exception as e:
         logger.error(f"AI channel handler failed ({mode}): {e}", exc_info=True)
         try:

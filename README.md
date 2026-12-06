@@ -9,9 +9,9 @@ The plan and channel spec are in [docs/ai-chat-plan.md](docs/ai-chat-plan.md).
 | Feature | Where | Flag (default) |
 |---|---|---|
 | Chat: each message opens a thread, the thread is the conversation | `AI_CHAT_CHANNEL_ID` text channel | `FEATURE_CHAT=true` |
-| Web search with numbered sources (SearXNG or DuckDuckGo) | `AI_SEARCH_CHANNEL_ID` text channel | `FEATURE_SEARCH=true` + `SEARCH_PROVIDER` |
-| Document drop (PDF, DOCX, TXT, MD up to 10 MB) to bullet summary, then questions in the thread | `AI_DOCS_CHANNEL_ID` text channel | `FEATURE_DOCS=true` |
-| Roleplay forum with PNG character cards; tags `conversation`, `role-play`, `question` | `FORUM_CHANNEL_ID` forum | `FEATURE_ROLEPLAY=true` |
+| Web search with numbered sources (SearXNG or DuckDuckGo); follow-ups keep the topic | forum post tagged `search` | `FEATURE_SEARCH=true` + `SEARCH_PROVIDER` |
+| Documents (PDF, DOCX, TXT, MD up to 10 MB) and images to a summary, then questions in the post | forum post tagged `docs` | `FEATURE_DOCS=true`, `FEATURE_VISION=true` |
+| Roleplay with PNG character cards; also `conversation` and `question` posts | forum post tagged `role-play` (`FORUM_CHANNEL_ID`) | `FEATURE_ROLEPLAY=true` |
 | Image generation (A1111 API, forum tag `image`) | forum | `FEATURE_IMAGE=false` |
 | TTS | | `FEATURE_TTS=false` |
 | RAG memory, reranker, classifier, emotion and action detectors | needs `WITH_ML=1` image | all `false` |
@@ -25,7 +25,7 @@ The bot needs its own application (never share a token with another bot, slash c
 
 1. Developer Portal, Bot tab: Public Bot off, **Message Content Intent on**.
 2. Invite with scopes `bot applications.commands` and permissions `326417632320` (view, send, send in threads, create public threads, manage threads, embed links, attach files, read history, add reactions). No Administrator.
-3. Give the bot role **Manage Webhooks** on the roleplay forum only (characters post with their own name and avatar).
+3. Give the bot role **Manage Webhooks** on the AI threads forum only (characters post with their own name and avatar).
 
 ## Run with Docker (kireserver)
 
@@ -48,3 +48,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt
 cp .env.example scripts/.env   # fill in DISCORD_TOKEN, OPENAI_API_KEY, OPENAI_API_BASE, OPENAI_MODEL
 cd scripts && ../.venv/bin/python bot.py
 ```
+
+## Live test
+
+`tests/e2e_live.py` drives the real handlers against the real model and search with fake Discord objects (nothing is posted). Run it inside the image; see the file header. `tests/last-e2e-run.log` holds the last run.
