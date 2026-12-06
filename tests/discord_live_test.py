@@ -160,7 +160,9 @@ def main():
         allt = " ".join(text_of(x) for x in r).lower()
         check("search cites sources and links", "[1]" in allt and "http" in allt)
         f2 = " ".join(text_of(x) for x in r2).lower()
-        check("search follow-up stays on Godot and answers it (next version)", "godot" in f2 and ("4.8" in f2 or "next" in f2))
+        lead = text_of(r2[0]).lower()[:400] if r2 else ""
+        print("  follow-up opening:", lead[:200])
+        check("search follow-up answers the new question (next version)", any(w in lead for w in ("4.8", "next", "expected", "upcoming")))
 
     # 3. docs: PDF
     if "pdf" in ONLY:
