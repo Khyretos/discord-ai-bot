@@ -111,7 +111,7 @@ class Channel(Sender):
         self.label = name
 
     async def webhooks(self):
-        return [Webhook(self.label)]
+        return []  # no webhook of ours yet: the bot creates one
 
     async def create_webhook(self, name=None, **kw):
         return Webhook(self.label)
@@ -156,6 +156,7 @@ class Message:
         self.attachments = list(attachments)
         self.created_at = datetime.now(timezone.utc)
         self.type = discord.MessageType.default
+        self.webhook_id = None
         self.thread = None
 
     async def reply(self, content=None, *, embed=None, **kw):
@@ -256,6 +257,8 @@ async def test_search(kees):
     check("search answer is on topic", "godot" in text)
     follow = joined(out[first:])
     check("search follow-up keeps the topic (sources about Godot)", "godot" in follow and "[embed]" in follow)
+    first_reply = next((t for _, t in out[first:] if "[embed]" not in t), "").lower()
+    check("search follow-up answers the new question (next version)", any(w in first_reply[:400] for w in ("4.8", "next", "expected", "upcoming")))
     check("search post answered once (starter not doubled)", sum(1 for w, t in out[:first] if "[embed]" not in t and t.strip()) >= 1 and first <= 4)
 
 

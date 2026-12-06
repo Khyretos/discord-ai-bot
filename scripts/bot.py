@@ -162,6 +162,19 @@ AI_ALLOWED_ROLE_IDS = {
     int(x) for x in os.getenv("AI_ALLOWED_ROLE_IDS", "").split(",") if x.strip().isdigit()
 }
 
+# Bots the AI answers as if they were people (for live tests in Discord;
+# empty = every bot is ignored). Webhook posts are never answered.
+TEST_ALLOWED_BOT_IDS = {
+    int(x) for x in os.getenv("TEST_ALLOWED_BOT_IDS", "").split(",") if x.strip().isdigit()
+}
+
+
+def ignored_author(author) -> bool:
+    if not getattr(author, "bot", False):
+        return False
+    return author.id not in TEST_ALLOWED_BOT_IDS or author.id == getattr(bot.user, "id", None)
+
+
 # Documents
 DOC_MAX_BYTES = int(os.getenv("DOC_MAX_BYTES", str(10 * 1024 * 1024)))
 DOC_MAX_CHARS = int(os.getenv("DOC_MAX_CHARS", "80000"))
@@ -1342,13 +1355,7 @@ async def handle_roleplay_thread(thread: discord.Thread, starter: discord.Messag
         f"thread_character_data[{thread.id}]['name'] = {thread_character_data[thread.id]['name']}"
     )
 
-    parent = thread.parent
-    webhooks = await parent.webhooks()
-    if webhooks:
-        webhook = webhooks[0]
-    else:
-        webhook = await parent.create_webhook(name=char_name)
-    thread_webhooks[thread.id] = webhook
+    thread_webhooks[thread.id] = await own_webhook(thread.parent, char_name)
 
     # --- Build the system prompt using the selected style ---
     system_content = format_system_prompt(ROLEPLAY_MODEL_STYLE, char_data, PROMPTS)
@@ -2111,15 +2118,30 @@ async def answer_question_in_thread(message: discord.Message, is_starter: bool =
 # ==================== Thread Restoration ====================
 
 
+async def own_webhook(parent, create_name: Optional[str]):
+    """A webhook on `parent` that this bot owns (other apps' webhooks have no
+    token for us and fail with 'does not have a token'). Creates one when
+    create_name is given and none exists."""
+    try:
+        for wh in await parent.webhooks():
+            if wh.token and wh.user and bot.user and wh.user.id == bot.user.id:
+                return wh
+    except discord.Forbidden:
+        logger.warning(f"No permission to list webhooks in {parent}")
+    if create_name:
+        return await parent.create_webhook(name="Loquendo characters")
+    return None
+
+
 async def restore_webhook_for_thread(thread: discord.Thread):
     if thread.id in thread_webhooks:
         return
 
     parent = thread.parent
-    webhooks = await parent.webhooks()
-    if webhooks:
-        thread_webhooks[thread.id] = webhooks[0]
-        logger.info(f"Reused existing webhook for thread {thread.id}")
+    existing = await own_webhook(parent, None)
+    if existing:
+        thread_webhooks[thread.id] = existing
+        logger.info(f"Reused our webhook for thread {thread.id}")
         return
 
     char_info = conv_store.get_character_info(thread.id)
@@ -2551,6 +2573,7 @@ async def answer_in_ai_thread(
         f"Use Discord markdown and keep answers focused."
     )
     search_results = []
+    question_block = ""
     history = conv_store.get_recent_messages(thread.id, limit=40) or []
     if mode == "search" and web_search:
         query = prompt
@@ -2590,17 +2613,24 @@ async def answer_in_ai_thread(
                 for i, r in enumerate(search_results, 1)
             )
             system += (
-                "\n\nAnswer using these web search results. Cite them inline as "
-                "[1], [2] and so on. If they don't answer the question, say so.\n\n"
-                + numbered
+                "\n\nYou answer with web search results, citing them inline as "
+                "[1], [2] and so on. If they don't answer the question, say so."
+            )
+            # Results go next to the question in the last turn, so a small
+            # model answers the new question instead of repeating the old one.
+            question_block = (
+                f"Web search results:\n{numbered}\n\n"
+                f"Question: {prompt}\n\n"
+                "Answer only this question. Do not repeat earlier answers."
             )
         else:
             system += "\n\nWeb search returned nothing; answer from your own knowledge and say so."
     if extra_system:
         system += "\n\n" + extra_system
 
+    final_text = question_block if search_results else prompt
     user_content = (
-        [{"type": "text", "text": prompt}] + images if images else prompt
+        [{"type": "text", "text": final_text}] + images if images else final_text
     )
     messages = [{"role": "system", "content": system}] + history + [
         {"role": "user", "content": user_content}
@@ -2962,7 +2992,7 @@ async def on_thread_create(thread: discord.Thread):
     tag = None
     if FORUM_CHANNEL_ID and thread.parent_id != FORUM_CHANNEL_ID:
         return  # threads in other channels are handled in on_message
-    if starter.author.bot:
+    if ignored_author(starter.author) or starter.webhook_id:
         return
     if "search" in tag_names and FEATURE_SEARCH:
         await run_forum_mode(thread, starter, "search", is_starter=True)
@@ -2993,7 +3023,7 @@ async def on_thread_create(thread: discord.Thread):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot:
+    if ignored_author(message.author) or message.webhook_id:
         return
     if isinstance(message.channel, discord.Thread) and message.id == message.channel.id:
         return  # a forum post's first message is handled by on_thread_create
