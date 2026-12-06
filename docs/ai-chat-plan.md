@@ -104,10 +104,10 @@ Compose, on kireserver at `~/Docker/Bots/discord-ai-bot/` with its README:
 
 ```yaml
 services:
-  loquendo-ai:
+  discord-ai-bot:
     build: ./src
-    image: kompas/loquendo-ai:local
-    container_name: loquendo-ai
+    image: kompas/discord-ai-bot:local
+    container_name: discord-ai-bot
     restart: unless-stopped
     env_file: .env            # DISCORD_TOKEN, OPENAI_API_KEY; mode 600, never committed
     environment:
@@ -142,7 +142,7 @@ networks:
 - No host ports. `default` gives egress to Discord and the OVMS endpoint.
 - Option to check later: join `ovms-backend` and call `ovms-queue` directly instead of going out through NPM (port to be verified).
 - Build goes through `kk-build submit --name "discord-ai-bot: image" -- ...`.
-- Deploy: back up `~/Docker/Bots/discord-ai-bot`, git bundle to `~/Docker/_scratch`, fast-forward, `nice -n 19 docker compose up -d --build --no-deps loquendo-ai`.
+- Deploy: back up `~/Docker/Bots/discord-ai-bot`, git bundle to `~/Docker/_scratch`, fast-forward, `nice -n 19 docker compose up -d --build --no-deps discord-ai-bot`.
 
 ## 5. Order of work after Kees answers
 
