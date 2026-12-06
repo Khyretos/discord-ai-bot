@@ -101,6 +101,39 @@ async def understand(question: str, chat: Callable[..., Awaitable[dict]]) -> Dic
     return {"game": question, "platform": "", "topic": question, "wants_cheats": True, "wants_images": False}
 
 
+# Short keys so "NES" never matches "Genesis" and "PS1" meets "PlayStation".
+_PLATFORM_RULES = [
+    ("snes", ["super nintendo", "snes", "super famicom", "sfc"]),
+    ("nes", ["nintendo entertainment system", "nes", "famicom", "family computer"]),
+    ("n64", ["nintendo 64", "n64"]),
+    ("gbc", ["game boy color", "gbc"]),
+    ("gba", ["game boy advance", "gba"]),
+    ("gb", ["game boy", "gb"]),
+    ("nds", ["nintendo ds", "nds", "ds"]),
+    ("gc", ["gamecube", "gcn", "gc"]),
+    ("md", ["mega drive", "genesis", "megadrive", "md"]),
+    ("sms", ["master system", "sms"]),
+    ("gg", ["game gear"]),
+    ("psp", ["playstation portable", "psp"]),
+    ("ps2", ["playstation 2", "ps2"]),
+    ("ps3", ["playstation 3", "ps3"]),
+    ("ps4", ["playstation 4", "ps4"]),
+    ("ps5", ["playstation 5", "ps5"]),
+    ("ps1", ["playstation", "ps1", "psx", "psone"]),
+    ("pc", ["pc", "windows", "dos", "microsoft windows"]),
+    ("switch", ["switch"]),
+    ("xbox", ["xbox"]),
+]
+
+
+def platform_key(name: str) -> str:
+    low = " " + re.sub(r"[^a-z0-9]+", " ", (name or "").lower()) + " "
+    for key, words in _PLATFORM_RULES:
+        if any(f" {w} " in low for w in words):
+            return key
+    return ""
+
+
 def pick_game(games: List[dict], platform: str, question: str = "") -> Optional[dict]:
     if not games:
         return None
@@ -110,9 +143,9 @@ def pick_game(games: List[dict], platform: str, question: str = "") -> Optional[
             if g.get("year") in years:
                 return g
     if platform:
-        p = platform.lower()
+        want = platform_key(platform)
         for g in games:
-            if any(p in x.lower() or x.lower() in p for x in g.get("platforms") or []):
+            if want and any(platform_key(x) == want for x in g.get("platforms") or []):
                 return g
     return games[0]
 
@@ -263,6 +296,8 @@ class Pager(discord.ui.View):
 
 ANSWER_PROMPT = """You answer a video game question for a Discord server. Use ONLY the numbered sources below.
 Cite sources inline like [1]. Be concrete: give the button inputs, codes, steps or locations the sources give.
+Cheat device codes (Game Genie, Action Replay, GameShark, raw RAM codes) ARE cheat codes: when the question asks for a cheat
+and such codes are in the sources, give them with the device and the game region they are for.
 If the sources don't answer it, say so plainly in one line. No more than 220 words. Plain text, short paragraphs or a short list.
 Answer in the language of the question."""
 
