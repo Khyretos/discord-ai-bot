@@ -2712,7 +2712,8 @@ ROUTER_PROMPT = (
     "- wiki: encyclopedic facts: history, science, geography, biographies, definitions\n"
     "- none: greetings, small talk, opinions, jokes, creative writing, questions "
     "about this conversation\n"
-    'Reply with JSON only: {"tool": "web|code|wiki|none", "query": "short search terms"}'
+    'Reply with JSON only: {"tool": "web|code|wiki|none", "query": "..."}\n'
+    "For wiki the query is the article title (e.g. Alan Turing); otherwise short search terms."
 )
 ROUTED_TOOLS = {"web": "web_search", "code": "code_search", "wiki": "wiki_search"}
 

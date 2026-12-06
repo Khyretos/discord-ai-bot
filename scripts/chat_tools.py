@@ -35,6 +35,7 @@ WIKI_FILES = {
 }
 
 TIMEOUTS = {"web_search": 15, "wiki_search": 30, "blender_scene": 300}
+WIKI_TOTAL_SECONDS = 75
 DEFAULT_TIMEOUT = 20
 
 FRIENDLY = {
@@ -79,7 +80,10 @@ WIKI_SCHEMA = {
         "parameters": {
             "type": "object",
             "properties": {
-                "query": {"type": "string", "description": "what to look up"},
+                "query": {
+                    "type": "string",
+                    "description": "the article title, e.g. 'Alan Turing' or 'Photosynthesis'",
+                },
                 "source": {
                     "type": "string",
                     "enum": ["wikipedia", "wikibooks", "archwiki", "gentoo"],
@@ -236,28 +240,10 @@ class ChatTools:
                 source = args.get("source") or "wikipedia"
                 lang = args.get("language") or "en"
                 path = WIKI_FILES.get((source, lang)) or WIKI_FILES.get((source, "en")) or WIKI_FILES[("wikipedia", "en")]
-                res = await client.call_tool(
-                    "zim_query",
-                    {
-                        "query": f"search {str(args.get('query', ''))[:200]}",
-                        "zim_file_path": path,
-                        "limit": 5,
-                        "synthesize": False,
-                    },
-                    timeout,
-                )
-                text = res["text"]
-                # a search lists titles; read the best article too
-                first = _first_title(text)
-                if first:
-                    art = await client.call_tool(
-                        "zim_query",
-                        {"query": f"summary of {first}", "zim_file_path": path,
-                         "max_content_length": 4000, "synthesize": False},
-                        timeout,
-                    )
-                    text += "\n\n" + art["text"]
-                return _cut(text), [], []
+                topic = " ".join(str(args.get("query", "")).split())[:120]
+                return await asyncio.wait_for(
+                    self._wiki(client, path, topic, timeout), WIKI_TOTAL_SECONDS
+                ), [], []
 
             if name == "blender_scene":
                 if not self._blender_allowed(user_id):
@@ -283,6 +269,39 @@ class ChatTools:
             logger.warning(f"Tool {name} failed: {e}")
             return f"{self.friendly(name)} failed: {str(e)[:200]}", [], []
 
+    async def _wiki(self, client, path, topic, timeout) -> str:
+        """The article named by the topic; if there is none, search and read the best hit."""
+        async def article(title):
+            res = await client.call_tool(
+                "zim_query",
+                {"query": f"get article {title.replace(' ', '_')}", "zim_file_path": path,
+                 "max_content_length": 5000, "synthesize": False},
+                timeout,
+            )
+            text = res["text"]
+            found = not res["is_error"] and "not found" not in text[:600].lower()
+            return text if found else None
+
+        if topic[:1].islower():
+            topic = topic[:1].upper() + topic[1:]
+        # A miss costs kiwix ~20 s, so only try a direct read for title-like topics.
+        if len(topic.split()) <= 4:
+            text = await article(topic)
+            if text:
+                return _cut(text)
+        res = await client.call_tool(
+            "zim_query",
+            {"query": f"search for {topic}", "zim_file_path": path, "limit": 5,
+             "synthesize": False},
+            timeout,
+        )
+        best = _best_title(res["text"], topic)
+        if best:
+            text = await article(best)
+            if text:
+                return _cut(text)
+        return _cut(res["text"])
+
     async def close(self):
         for c in self.clients.values():
             await c.close()
@@ -291,6 +310,23 @@ class ChatTools:
 def _cut(text: str) -> str:
     text = text or ""
     return text if len(text) <= RESULT_MAX_CHARS else text[:RESULT_MAX_CHARS] + "\n…(cut)"
+
+
+def _best_title(search_text: str, topic: str) -> Optional[str]:
+    """The search hit whose title shares the most words with the topic."""
+    want = {w.lower().strip(",.()") for w in topic.split()}
+    best, score = None, -1.0
+    titles = []
+    for line in (search_text or "").splitlines():
+        line = line.strip()
+        if line.startswith("Path:"):
+            titles.append(line.split(":", 1)[1].strip().strip("`"))
+    for rank, t in enumerate(titles):
+        words = {w.lower().strip(",.()") for w in t.replace("_", " ").split()}
+        sc = len(words & want) - 0.3 * len(words - want) - 0.1 * rank
+        if sc > score:
+            best, score = t, sc
+    return best
 
 
 def _first_title(search_text: str) -> Optional[str]:
