@@ -639,6 +639,12 @@ def fit_messages(messages: List[dict], budget: int) -> List[dict]:
         used += cost
     if len(kept) < len(rest):
         logger.info(f"Trimmed {len(rest) - len(kept)} old messages to fit {budget} tokens")
+    # Chat templates such as Qwen's accept a single system message, first.
+    if len(system) > 1:
+        merged = "\n\n".join(
+            str(m.get("content", "")) for m in system if m.get("content")
+        )
+        system = [{"role": "system", "content": merged}]
     return system + list(reversed(kept))
 
 
