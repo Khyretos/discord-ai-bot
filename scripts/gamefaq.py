@@ -20,6 +20,10 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
+import html as htmlmod
+from urllib.parse import urlparse
+
+import aiohttp
 import discord
 
 from mcp_client import MCPClient
@@ -147,10 +151,37 @@ def set_score(cs: dict, question: str) -> float:
     return best + region
 
 
+def asked_years(question: str) -> set:
+    return {int(y) for y in re.findall(r"\b(19[7-9]\d|20[0-4]\d)\b", question)}
+
+
+def asks_remake(question: str) -> bool:
+    return bool(re.search(r"\b(remake|remaster(ed)?|reimagin\w*)\b", question, re.I))
+
+
+def web_only_reason(game: Optional[dict], question: str, name: str) -> str:
+    """Why the bible can't answer this game (empty when it can). A year or "remake" in the
+    question that the picked game doesn't match means the game isn't in the bible yet:
+    answering about the 1998 original would be wrong."""
+    if not game:
+        return f"**{name}** isn't in the Gaming Bible (IGDB) yet"
+    years = asked_years(question)
+    if years and game.get("year") not in years:
+        y = ", ".join(str(x) for x in sorted(years))
+        return f"the Gaming Bible only knows **{game['title']}** ({game.get('year', '?')}), not the {y} version"
+    if asks_remake(question) and not re.search(r"remake|remaster|reimagin", game.get("title", ""), re.I):
+        return f"the Gaming Bible only knows the original **{game['title']}** ({game.get('year', '?')}), not the remake"
+    return ""
+
+
 def pick_game(games: List[dict], platform: str, question: str = "") -> Optional[dict]:
     if not games:
         return None
-    years = {int(y) for y in re.findall(r"\b(19[7-9]\d|20[0-4]\d)\b", question)}
+    years = asked_years(question)
+    if asks_remake(question):
+        for g in games:
+            if re.search(r"remake|remaster|reimagin", g.get("title", ""), re.I) and (not years or g.get("year") in years):
+                return g
     if years:
         for g in games:
             if g.get("year") in years:
@@ -223,9 +254,11 @@ def working_page(info: dict) -> discord.Embed:
     return e
 
 
-def sources_pages(info: dict, refs: List[str]) -> List[discord.Embed]:
+def sources_pages(info: dict, refs: List[str], igdb: bool = True) -> List[discord.Embed]:
     src = info.get("source", {})
-    lines = list(refs) + [f"• Game info and cover: [IGDB]({src.get('url') or 'https://www.igdb.com'}) · fetched {src.get('fetched', today())}"]
+    lines = list(refs)
+    if igdb:
+        lines.append(f"• Game info and cover: [IGDB]({src.get('url') or 'https://www.igdb.com'}) · fetched {src.get('fetched', today())}")
     pages, cur = [], ""
     for l in lines:
         if cur and len(cur) + len(l) + 1 > 3000:
@@ -285,6 +318,246 @@ def web_page(info: dict, results: List[dict]) -> Optional[discord.Embed]:
     e = discord.Embed(title=f"From the web · {info['title']}", description=clip("\n\n".join(lines), DESC_MAX), color=GREY)
     e.set_footer(text=f"Web search (SearXNG) · fetched {today()} · each link credits its own author")
     return e
+
+
+# ---------------------------------------------------------------- web fallback
+
+UA = "Mozilla/5.0 (compatible; GamingBibleBot/1.0)"
+_BLOCK_IMG = ("pinimg.com", "pinterest.", "ytimg.com", "fbcdn.", "instagram.")
+_DATE_RES = [
+    re.compile(r'(?:article:published_time|datePublished|article:modified_time|dateModified)["\']?\s*(?:content=|:)\s*["\'](\d{4}-\d{2}-\d{2})'),
+    re.compile(r'<time[^>]+datetime=["\'](\d{4}-\d{2}-\d{2})'),
+]
+
+
+def domain(url: str) -> str:
+    try:
+        return urlparse(url).netloc.removeprefix("www.")
+    except Exception:
+        return ""
+
+
+def _page_text(raw: str) -> str:
+    raw = re.sub(r"(?is)<(script|style|noscript|svg|nav|footer|header|aside|form)[^>]*>.*?</\1>", " ", raw)
+    raw = re.sub(r"(?i)<br\s*/?>|</(p|div|li|h[1-6]|tr|section|article)>", "\n", raw)
+    raw = re.sub(r"(?i)<h[1-6][^>]*>", "\n## ", raw)
+    raw = re.sub(r"(?i)<li[^>]*>", "\n- ", raw)
+    text = htmlmod.unescape(re.sub(r"<[^>]+>", " ", raw))
+    lines = [re.sub(r"[ \t\xa0]+", " ", l).strip() for l in text.split("\n")]
+    return "\n".join(l for l in lines if len(l) > 2)
+
+
+def _relevant(text: str, topic: str, limit: int = 2200) -> str:
+    terms = [w for w in re.findall(r"[a-z0-9]+", topic.lower()) if len(w) > 2]
+    lines = text.split("\n")
+    keep, size = [], 0
+    for i, l in enumerate(lines):
+        low = l.lower()
+        if l.startswith("## ") or any(t in low for t in terms):
+            chunk = l if l.startswith("## ") else " ".join(lines[i:i + 2])
+            if keep and keep[-1] == chunk:
+                continue
+            keep.append(chunk)
+            size += len(chunk)
+            if size > limit:
+                break
+    out = "\n".join(keep)
+    return out if len(out) > 200 else text[:limit]
+
+
+async def fetch_pages(results: List[dict], topic: str, n: int = 3) -> None:
+    """Read the top pages (generic user agent, short timeout): adds "text" and, when the
+    page states it, "date" (published or updated) to each result."""
+    timeout = aiohttp.ClientTimeout(total=10)
+
+    async def one(session, r):
+        try:
+            async with session.get(r["link"], headers={"User-Agent": UA}, allow_redirects=True) as resp:
+                if resp.status != 200 or "html" not in resp.headers.get("Content-Type", ""):
+                    return
+                buf = bytearray()
+                async for chunk in resp.content.iter_chunked(65536):
+                    buf += chunk
+                    if len(buf) > 2_000_000:
+                        break
+                raw = buf.decode("utf-8", "replace")
+        except Exception as e:
+            logger.info(f"gamefaq: page fetch failed for {domain(r['link'])}: {e}")
+            return
+        if not r.get("date"):
+            for rx in _DATE_RES:
+                m = rx.search(raw)
+                if m:
+                    r["date"] = m.group(1)
+                    break
+        r["text"] = _relevant(_page_text(raw), topic)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        await asyncio.gather(*(one(session, r) for r in results[:n]))
+
+
+async def web_images(web, query: str, must: str = "", n: int = 6) -> List[dict]:
+    """Pictures for the Answer tab, each kept with the page it came from (the credit)."""
+    if web is None or not hasattr(web, "search_images"):
+        return []
+    try:
+        rows = await web.search_images(query, num_results=40)
+    except Exception as e:
+        logger.warning(f"gamefaq: image search failed: {e}")
+        return []
+    out, seen, per_site = [], set(), {}
+    for r in rows:
+        img, page = r.get("img", ""), r.get("link", "")
+        if not img.startswith("https://") or any(b in img for b in _BLOCK_IMG) or img in seen:
+            continue
+        if must and not re.search(must, r.get("title", "") + " " + page + " " + img, re.I):
+            continue
+        d = domain(page)
+        if per_site.get(d, 0) >= 3:
+            continue
+        per_site[d] = per_site.get(d, 0) + 1
+        seen.add(img)
+        out.append(r)
+        if len(out) >= n:
+            break
+    return out
+
+
+def image_pages(title: str, images: List[dict]) -> List[discord.Embed]:
+    out = []
+    for i, r in enumerate(images, 1):
+        e = discord.Embed(title=f"🖼️ {title} · picture {i}/{len(images)}", url=r["link"],
+                          description=f"From [{clip(r.get('title', ''), 120)}]({r['link']})", color=ORANGE)
+        e.set_image(url=r["img"])
+        e.set_footer(text=f"Picture: {domain(r['link'])} (their work, linked above) · found {today()}")
+        out.append(e)
+    return out
+
+
+def web_ref(n: int, r: dict) -> str:
+    dated = f"published/updated {r['date']}" if r.get("date") else "date not stated"
+    return f"[{n}] [{r['title'][:80]}]({r['link']}) · {domain(r['link'])} · {dated} · fetched {today()}"
+
+
+INFO_PROMPT = """From the web snippets below, return JSON only about the game named, or empty strings when the snippets don't say:
+{"title": "<official title>", "release": "<release date as written>", "platforms": "<comma list>", "developer": "", "publisher": "", "summary": "<two sentences>"}"""
+
+
+async def web_info(name: str, web, chat) -> dict:
+    info = {"title": name, "summary": "", "releases": [], "platforms": [], "web": True}
+    if web is None:
+        return info
+    try:
+        rows = await web.search(f"{name} release date platforms developer", num_results=6)
+    except Exception:
+        rows = []
+    if not rows:
+        return info
+    try:
+        r = await chat([
+            {"role": "system", "content": INFO_PROMPT},
+            {"role": "user", "content": f"Game: {name}\n\n" + "\n".join(f"- {x['title']}: {x.get('snippet', '')}" for x in rows)},
+        ], max_tokens=300, temperature=0)
+        m = re.search(r"\{.*\}", r["choices"][0]["message"]["content"], re.S)
+        d = json.loads(m.group(0)) if m else {}
+    except Exception as e:
+        logger.warning(f"gamefaq: web info failed: {e}")
+        d = {}
+    info.update({k: v for k, v in d.items() if isinstance(v, str) and v})
+    info["title"] = d.get("title") or name
+    info["web_rows"] = rows
+    return info
+
+
+def web_overview_page(info: dict, reason: str, cover: str = "") -> discord.Embed:
+    e = discord.Embed(title=info["title"], description=(f"⚠️ Not in the Gaming Bible yet: {reason}. "
+                                                         "This card is from the web and unverified.\n\n" + clip(info.get("summary", ""), 700)),
+                      color=GREY)
+    if cover:
+        e.set_thumbnail(url=cover)
+    for key, label in (("release", "Released"), ("platforms", "Platforms"), ("developer", "Developer"), ("publisher", "Publisher")):
+        if info.get(key):
+            e.add_field(name=label, value=str(info[key])[:1024], inline=key in ("developer", "publisher"))
+    rows = info.get("web_rows") or []
+    if rows:
+        e.add_field(name="From", value="\n".join(f"[{clip(x['title'], 60)}]({x['link']})" for x in rows[:3])[:1024], inline=False)
+    e.set_footer(text=f"Web search (SearXNG) · fetched {today()} · not checked against IGDB")
+    return e
+
+
+async def run_web(thread, status, step, question: str, q: dict, reason: str, chat, web) -> None:
+    name = q["game"]
+    years = asked_years(question)
+    if years and not any(str(y) in name for y in years):
+        name += " " + " ".join(str(y) for y in sorted(years))
+    if asks_remake(question) and "remake" not in name.lower():
+        name += " remake"
+    topic = q.get("topic", "")
+    await step(f"🌐 {reason[0].upper() + reason[1:]}. Searching the web instead… (2/4)")
+
+    async def nothing():
+        return []
+
+    tasks = [web.search(f"{name} {topic}".strip(), num_results=8) if web else nothing(),
+             web_info(name, web, chat)]
+    must = ""
+    if years or asks_remake(question):
+        must = "|".join([str(y) for y in years] + (["remake", "remaster"] if asks_remake(question) else []))
+    tasks.append(web_images(web, f"{name} {topic}".strip(), must=must, n=6))
+    res = await asyncio.gather(*tasks, return_exceptions=True)
+    results = res[0] if isinstance(res[0], list) else []
+    info = res[1] if isinstance(res[1], dict) else {"title": name}
+    images = res[2] if isinstance(res[2], list) else []
+    if must:
+        # Drop pages that are clearly about the original when a newer version is asked.
+        keep = [r for r in results if re.search(must, r["title"] + " " + r["link"], re.I)]
+        results = keep or results
+    cover = images[0]["img"] if images else ""
+
+    pager = Pager(web_overview_page(info, reason, cover))
+    pager.pages = [working_page({"title": info["title"], "cover": cover})] + image_pages(info["title"], images)
+    pager.message = await thread.send(embed=pager.render(), view=pager)
+    await step("📰 Reading the best web guides… (3/4)")
+    await fetch_pages(results, topic, n=5)
+
+    refs, ctx = [], []
+    for n, r in enumerate(results[:8], 1):
+        refs.append(web_ref(n, r))
+        body = r.get("text") or r.get("snippet", "")
+        ctx.append(f"[{n}] {r['title']} ({domain(r['link'])}, {r.get('date') or 'undated'}):\n{body[:2200]}")
+
+    await step("✍️ Writing the answer… (4/4)")
+    answer = ""
+    if ctx:
+        try:
+            r = await chat([
+                {"role": "system", "content": WEB_ANSWER_PROMPT},
+                {"role": "user", "content": f"Game: {info['title']}\nQuestion: {question}\n\nSources:\n" + "\n\n".join(ctx)},
+            ], max_tokens=700, temperature=0.3)
+            answer = r["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            logger.warning(f"gamefaq: web answer failed: {e}")
+    if not answer:
+        answer = ("I couldn't find this game in the bible or get a good answer from the web this time."
+                  if not results else "I couldn't write an answer this time; the 📜 Sources tab lists the web guides I found.")
+
+    e = discord.Embed(title=f"🌐 {info['title']}", description=clip(answer, DESC_MAX), color=ORANGE)
+    if cover:
+        e.set_thumbnail(url=cover)
+    e.set_footer(text="Answer by Loquendo AI from the web (not in the bible yet) · 📜 Sources credits every page · ▶ pictures")
+    pager.pages[0] = e
+    img_refs = [f"🖼️ Picture {i}: [{clip(r.get('title', ''), 70)}]({r['link']}) · {domain(r['link'])} · found {today()}"
+                for i, r in enumerate(images, 1)]
+    src_info = {"title": info["title"], "source": {"url": "", "fetched": today()}}
+    pager.tabs["sources"] = sources_pages(src_info, refs + img_refs, igdb=False)
+    pager.working = False
+    pager.tab = "answer"
+    pager.pos["answer"] = 0
+    await pager.refresh()
+    try:
+        await status.delete()
+    except discord.HTTPException:
+        pass
 
 
 class Pager(discord.ui.View):
@@ -376,6 +649,10 @@ Never claim a code does more than its description says.
 If the sources don't answer it, say so plainly in one line. No more than 220 words. Plain text, short paragraphs or a short list.
 Answer in the language of the question."""
 
+WEB_ANSWER_PROMPT = ANSWER_PROMPT + """
+This game is NOT in our own bible: everything comes from the web sources. Start with one short line saying so.
+Only use sources about the exact version asked for (e.g. the 2026 remake, not the 1998 original) and say when they disagree."""
+
 
 async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitable[dict]], web) -> None:
     status = await thread.send(embed=discord.Embed(
@@ -390,8 +667,9 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     q = await understand(question, chat)
     found = await bible("search_game", {"query": q["game"]})
     game = pick_game(found.get("games") or [], q.get("platform", ""), question)
-    if not game:
-        await step(f"I couldn't find a game called **{q['game']}** in IGDB. Try the exact title.")
+    reason = web_only_reason(game, question, q["game"])
+    if reason:
+        await run_web(thread, status, step, question, q, reason, chat, web)
         return
     await step(f"📖 Found **{game['title']}** ({game.get('year', '?')}). Reading the bible… (2/4 info, cheats, guides)")
     info = await bible("game_info", {"id": game["id"]})
@@ -423,11 +701,20 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     await step(f"🌐 Bible pages are up. Searching the web for what's missing… (3/4)")
 
     web_results: List[dict] = []
+    images: List[dict] = []
     if web is not None:
-        try:
-            web_results = await web.search(f"{info['title']} {q.get('topic', '')}".strip(), num_results=5)
-        except Exception as e:
-            logger.warning(f"gamefaq: web search failed: {e}")
+        query = f"{info['title']} {q.get('topic', '')}".strip()
+        got = await asyncio.gather(web.search(query, num_results=5),
+                                   web_images(web, query, n=6) if q.get("wants_images") else asyncio.sleep(0, []),
+                                   return_exceptions=True)
+        if isinstance(got[0], list):
+            web_results = got[0]
+        else:
+            logger.warning(f"gamefaq: web search failed: {got[0]}")
+        images = got[1] if isinstance(got[1], list) else []
+        if images:
+            pager.pages += image_pages(info["title"], images)
+            await pager.refresh()
 
     # Numbered sources for the written answer.
     refs, ctx = [], []
@@ -447,7 +734,7 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
         ctx.append(f"[{n}] Cheat codes:\n" + "\n".join(lines))
     for r in web_results:
         n += 1
-        refs.append(f"[{n}] [{r['title'][:80]}]({r['link']}) · web, fetched {today()}")
+        refs.append(web_ref(n, r))
         ctx.append(f"[{n}] Web: {r['title']}\n{r.get('snippet', '')}")
 
     await step("✍️ Writing the answer… (4/4)")
@@ -467,6 +754,8 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
 
     pager.pages[0] = answer_page(info, answer)
     wp = web_page(info, web_results)
+    refs += [f"🖼️ Picture {i}: [{clip(r.get('title', ''), 70)}]({r['link']}) · {domain(r['link'])} · found {today()}"
+             for i, r in enumerate(images, 1)]
     pager.tabs["sources"] = sources_pages(info, refs) + ([wp] if wp else [])
     pager.working = False
     pager.tab = "answer"

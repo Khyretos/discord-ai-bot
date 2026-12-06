@@ -28,7 +28,7 @@ QUESTIONS = [
     ("PC", "!gamefaq God mode cheat in Doom 1993 on PC"),
     ("GameCube", "!gamefaq How do I unlock Mewtwo in Super Smash Bros. Melee?"),
     ("GBA", "!gamefaq Where do I catch Rayquaza in Pokemon Emerald?"),
-    ("N64 images", "!game-faq Show me pictures of the Gold Skulltula locations in Ocarina of Time"),
+    ("Switch 2 web", "!game-faq Show me pictures of the Gold Skulltula locations in the Ocarina of Time remake (2026)"),
 ]
 
 TOKEN = sys.stdin.read().strip()
