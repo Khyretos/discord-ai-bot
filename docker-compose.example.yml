@@ -20,6 +20,7 @@ services:
       FORUM_CHANNEL_ID: ""        # 🧵│ai-threads forum (tags: search, docs, role-play, conversation, question, image)
       AI_CHAT_CHANNEL_ID: ""      # 💬│ai-chat
       # read-only knowledge tools for ai-chat; tokens (SO_MCP_TOKEN, ...) go in .env
+      GAMING_BIBLE_URL: "http://gaming-bible:8000/mcp"   # !gamefaq; token GAMING_BIBLE_TOKEN in .env
       MCP_SERVERS: "so=http://so-mcp:8000/mcp|SO_MCP_TOKEN;docs=http://docs-mcp:8000/mcp|DOCS_MCP_TOKEN;kiwix=http://kiwix-mcp:8000/mcp|KIWIX_MCP_TOKEN"
       MCP_TOOL_ALLOWLIST: "search_stackoverflow,get_post,search_stackexchange,get_stackexchange_post,search_docs,get_doc,list_docs,zim_query"
       FEATURE_IMAGE: "false"

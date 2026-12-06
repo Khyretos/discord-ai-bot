@@ -30,6 +30,7 @@ from openai_client import OpenAIClient
 from pagination import Pagination
 from web_search import WebSearch
 from chat_tools import ChatTools
+import gamefaq
 
 # Optional modules that need the ML extras (requirements-ml.txt).
 # They load only when installed; their flags decide whether they are used.
@@ -2629,6 +2630,69 @@ async def route_ask_message(message: discord.Message) -> bool:
     return True
 
 
+def is_gamefaq_thread(channel) -> bool:
+    return (
+        isinstance(channel, discord.Thread)
+        and bot.user is not None
+        and channel.owner_id == bot.user.id
+        and channel.name.startswith(gamefaq.THREAD_PREFIX)
+    )
+
+
+async def run_gamefaq(message: discord.Message, thread: discord.Thread, question: str):
+    _user_busy.add(message.author.id)
+    try:
+        await gamefaq.run(thread, question, chat_completion, web_search)
+    except Exception as e:
+        logger.error(f"gamefaq failed: {e}", exc_info=True)
+        try:
+            await thread.send("Something went wrong while looking that up. Try again in a moment.")
+        except Exception:
+            pass
+    finally:
+        _user_busy.discard(message.author.id)
+
+
+async def route_gamefaq_message(message: discord.Message) -> bool:
+    """`!gamefaq <question>` (or `!game-faq`) opens a 🎮 thread with paged answers from
+    the Gaming Bible; a new message in that thread asks again about the same game."""
+    if not gamefaq.enabled() or message.type not in (
+        discord.MessageType.default, discord.MessageType.reply
+    ):
+        return False
+    channel = message.channel
+    question = gamefaq.strip_prefix(message.content)
+    if is_gamefaq_thread(channel):
+        text = question if question is not None else (message.content or "").strip()
+        if not text:
+            return True
+        if await ask_gate(message):
+            # Keep the game in view: the thread name holds the first question.
+            await run_gamefaq(message, channel, f"{text} (about: {channel.name[2:]})")
+        return True
+    if question is None:
+        return False
+    if not ask_allowed_in(channel) or isinstance(channel, discord.Thread):
+        return True
+    if not question:
+        await message.reply(
+            "Write your question after the command, like `!gamefaq how do I get 99 lives in Contra?`",
+            mention_author=False, delete_after=20,
+        )
+        return True
+    if not await ask_gate(message):
+        return True
+    try:
+        thread = await message.create_thread(
+            name=thread_title(gamefaq.THREAD_PREFIX, question), auto_archive_duration=1440
+        )
+    except discord.HTTPException as e:
+        logger.warning(f"gamefaq: could not create a thread in #{channel}: {e}")
+        return True
+    await run_gamefaq(message, thread, question)
+    return True
+
+
 async def route_ai_channel_message(message: discord.Message) -> bool:
     """Handle messages in the AI CHAT text channels and their threads.
     Returns True when the message belonged to one of them."""
@@ -3327,6 +3391,8 @@ async def on_message(message: discord.Message):
         return
     if isinstance(message.channel, discord.Thread) and message.id == message.channel.id:
         return  # a forum post's first message is handled by on_thread_create
+    if await route_gamefaq_message(message):
+        return
     if await route_ai_channel_message(message):
         return
     if await route_ask_message(message):
