@@ -314,7 +314,7 @@ def guide_pages(info: dict, guides: dict) -> List[discord.Embed]:
 def web_page(info: dict, results: List[dict]) -> Optional[discord.Embed]:
     if not results:
         return None
-    lines = [f"**[{i}] [{r['title'][:90]}]({r['link']})**\n{clip(r.get('snippet', ''), 220)}" for i, r in enumerate(results, 1)]
+    lines = [f"**[{i}] [{r['title'][:90]}]({r['link']})**{lang_note(r)}\n{clip(r.get('snippet', ''), 220)}" for i, r in enumerate(results, 1)]
     e = discord.Embed(title=f"From the web · {info['title']}", description=clip("\n\n".join(lines), DESC_MAX), color=GREY)
     e.set_footer(text=f"Web search (SearXNG) · fetched {today()} · each link credits its own author")
     return e
@@ -426,6 +426,52 @@ async def web_images(web, query: str, must: str = "", n: int = 6) -> List[dict]:
 _NO_PICS = re.compile(r"[^\n.]*\b(?:do(?:es)? not|don't|doesn't|no)\b[^\n.]*\b(?:pictures?|images?|screenshots?)\b[^\n.]*\.\s*(?:However,\s*)?", re.I)
 
 
+def apply_cover(pager, url: str) -> None:
+    """Put the game's cover top right on every page that has no thumbnail yet."""
+    if not url:
+        return
+    for pages in pager.tabs.values():
+        for e in pages:
+            if not (e.thumbnail and e.thumbnail.url):
+                e.set_thumbnail(url=url)
+
+
+async def fill_cover(pager, info: dict, web, game_id) -> None:
+    """Best effort, in the background: the cover can come after the first pages. Asks the
+    bible again (IGDB can be slow), then an image search for the box art."""
+    if info.get("cover"):
+        apply_cover(pager, info["cover"])
+        return
+    url = ""
+    if game_id:
+        for wait in (2, 6):
+            await asyncio.sleep(wait)
+            try:
+                url = (await bible("game_info", {"id": game_id})).get("cover") or ""
+            except Exception:
+                url = ""
+            if url:
+                break
+    if not url and web is not None:
+        year = (info.get("first_release") or "")[:4]
+        found = await web_images(web, f"{info['title']} {year} video game cover art".replace("  ", " "), n=1)
+        url = found[0]["img"] if found else ""
+    if url:
+        info["cover"] = url
+        apply_cover(pager, url)
+        await pager.refresh()
+
+
+async def finish_cover(pager, info: dict, job) -> None:
+    """Final render: wait a little for the cover job, then show the pages with the cover."""
+    try:
+        await asyncio.wait_for(asyncio.shield(job), timeout=12)
+    except Exception:
+        pass  # it keeps running and refreshes the message when it lands
+    apply_cover(pager, info.get("cover", ""))
+    await pager.refresh()
+
+
 def image_pages(title: str, images: List[dict]) -> List[discord.Embed]:
     out = []
     for i, r in enumerate(images, 1):
@@ -439,7 +485,98 @@ def image_pages(title: str, images: List[dict]) -> List[discord.Embed]:
 
 def web_ref(n: int, r: dict) -> str:
     dated = f"published/updated {r['date']}" if r.get("date") else "date not stated"
-    return f"[{n}] [{r['title'][:80]}]({r['link']}) · {domain(r['link'])} · {dated} · fetched {today()}"
+    return f"[{n}] [{r['title'][:80]}]({r['link']}) · {domain(r['link'])} · {dated} · fetched {today()}{lang_note(r)}"
+
+FLAGS = {"ja": ("🇯🇵", "Japanese"), "zh": ("🇨🇳", "Chinese"), "ko": ("🇰🇷", "Korean"), "fr": ("🇫🇷", "French"),
+         "de": ("🇩🇪", "German"), "es": ("🇪🇸", "Spanish"), "it": ("🇮🇹", "Italian"), "pt": ("🇧🇷", "Portuguese"),
+         "ru": ("🇷🇺", "Russian"), "pl": ("🇵🇱", "Polish"), "nl": ("🇳🇱", "Dutch"), "sv": ("🇸🇪", "Swedish")}
+
+ANGLE_PROMPT = """You plan web searches about a video game question. Return JSON only:
+{"lang": "<ISO 639-1 code of the developer's home country language>",
+ "native_topic": "<the topic translated into that language, a few words as fans there search it; empty when lang is en>",
+ "wiki_query": "<an English query aimed at the game's fan wiki: '<title> wiki <topic>'>"}
+Developer home languages: Capcom, Nintendo, Sega, Square Enix, Bandai Namco, FromSoftware, Konami, Koei Tecmo, Atlus, Level-5, Game Freak, PlatinumGames, Arc System Works -> ja.
+TiMi, Tencent, NetEase, miHoYo/HoYoverse, Game Science, Papergames, Kuro Games, Hypergryph -> zh. Nexon, NCSoft, Krafton, Pearl Abyss, Shift Up, Netmarble -> ko.
+CD Projekt, Techland -> pl. Ubisoft, Quantic Dream, Arkane Lyon -> fr. Crytek, Piranha Bytes -> de. 4A Games -> ru. US, UK, Canadian, Australian studios -> en.
+When two developers are listed and one is Japanese, Chinese or Korean, use that one's language.
+Example: Monster Hunter Wilds by Capcom, topic best early weapons -> {"lang": "ja", "native_topic": "序盤 おすすめ武器", "wiki_query": "Monster Hunter Wilds wiki best early weapons"}"""
+
+_CJK = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]")
+
+
+def result_lang(r: dict) -> str:
+    if r.get("lang"):
+        return r["lang"]
+    text = r.get("title", "") + " " + (r.get("text") or r.get("snippet", ""))[:400]
+    if re.search(r"[\u3040-\u30ff]", text):
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", text):
+        return "ko"
+    if _CJK.search(text):
+        return "zh"
+    return "en"
+
+
+async def research(web, chat, title: str, topic: str, developers: str = "", must: str = "") -> List[dict]:
+    """Search from several angles when the bible has nothing: plain, the game's fan wiki,
+    and its home language (a Japanese game gets Japanese sources). Then read the best
+    pages. Each result keeps the language it is in, so the answer can mark translations."""
+    if web is None:
+        return []
+    plan = {"lang": "en", "native_topic": "", "wiki_query": f"{title} wiki {topic}"}
+    try:
+        r = await chat([{"role": "system", "content": ANGLE_PROMPT},
+                        {"role": "user", "content": f"Game: {title}\nDeveloper: {developers or 'unknown'}\nTopic: {topic}"}],
+                       max_tokens=200, temperature=0)
+        m = re.search(r"\{.*\}", r["choices"][0]["message"]["content"], re.S)
+        if m:
+            plan.update({k: v for k, v in json.loads(m.group(0)).items() if isinstance(v, str) and v})
+    except Exception as e:
+        logger.warning(f"gamefaq: search plan failed: {e}")
+    lang = plan["lang"].lower()[:2]
+    if "wiki" not in plan["wiki_query"].lower():
+        plan["wiki_query"] = f"{title} wiki {topic}"
+    jobs = [web.search(f"{title} {topic}".strip(), num_results=8), web.search(plan["wiki_query"], num_results=6)]
+    # The English title, not a guessed local one: a small model mixes up series titles.
+    if lang != "en" and plan.get("native_topic") and hasattr(web, "search_lang"):
+        jobs.append(web.search_lang(f"{title} {plan['native_topic']}", 8, lang))
+    got = await asyncio.gather(*jobs, return_exceptions=True)
+    lists = [g if isinstance(g, list) else [] for g in got]
+    native = lists[2] if len(lists) > 2 else []
+    for r in native:
+        r["lang"] = lang
+    logger.info(f"gamefaq: research {title!r} lang={lang} results={[len(l) for l in lists]}")
+    # Interleave the angles so each gets read, drop duplicates.
+    merged, seen = [], set()
+    for i in range(max((len(l) for l in lists), default=0)):
+        for l in lists:
+            if i < len(l) and l[i].get("link") and l[i]["link"] not in seen:
+                seen.add(l[i]["link"])
+                merged.append(l[i])
+    if must:
+        keep = [r for r in merged if re.search(must, r["title"] + " " + r["link"], re.I) or r.get("lang", "en") != "en"]
+        merged = keep or merged
+    # Keep up to 3 home-language pages even when the English angles fill the list.
+    top = merged[:10]
+    extra = [r for r in native if r not in top and result_lang(r) == lang][:max(0, 3 - sum(1 for r in top if r.get("lang") == lang))]
+    merged = top[:10 - len(extra)] + extra
+    await fetch_pages(merged, topic, n=8)
+    for r in merged:
+        r["lang"] = result_lang(r)
+    return merged
+
+
+def lang_note(r: dict) -> str:
+    flag, name = FLAGS.get(r.get("lang", "en"), ("🌐", r.get("lang", "")))
+    return "" if r.get("lang", "en") == "en" else f" · {flag} {name}, roughly translated"
+
+
+def web_ctx(n: int, r: dict) -> str:
+    lang = r.get("lang", "en")
+    tag = "" if lang == "en" else f" [in {FLAGS.get(lang, ('', lang))[1] or lang}: translate it, and mark facts from it with {FLAGS.get(lang, ('🌐',))[0]}]"
+    body = r.get("text") or r.get("snippet", "")
+    return f"[{n}] {r['title']} ({domain(r['link'])}, {r.get('date') or 'undated'}){tag}:\n{body[:2000]}"
+
 
 
 INFO_PROMPT = """From the web snippets below, return JSON only about the game named, or empty strings when the snippets don't say:
@@ -501,11 +638,10 @@ async def run_web(thread, status, step, question: str, q: dict, reason: str, cha
     async def nothing():
         return []
 
-    tasks = [web.search(f"{name} {topic}".strip(), num_results=8) if web else nothing(),
-             web_info(name, web, chat)]
     must = ""
     if years or asks_remake(question):
         must = "|".join([str(y) for y in years] + (["remake", "remaster"] if asks_remake(question) else []))
+    tasks = [nothing(), web_info(name, web, chat)]
     tasks.append(web_images(web, f"{name} {topic}".strip(), must=must, n=6))
     tasks.append(web_images(web, f"{name} box art cover", must=must, n=1))
     res = await asyncio.gather(*tasks, return_exceptions=True)
@@ -517,23 +653,20 @@ async def run_web(thread, status, step, question: str, q: dict, reason: str, cha
                    + (["remake"] if asks_remake(question) and "remake" not in info["title"].lower() else []))
     if tag:
         info["title"] = f"{info['title']} ({tag})"
-    if must:
-        # Drop pages that are clearly about the original when a newer version is asked.
-        keep = [r for r in results if re.search(must, r["title"] + " " + r["link"], re.I)]
-        results = keep or results
     cover = (covers or images or [{}])[0].get("img", "")
 
     pager = Pager(web_overview_page(info, reason, cover))
     pager.pages = [working_page({"title": info["title"], "cover": cover})] + image_pages(info["title"], images)
     pager.message = await thread.send(embed=pager.render(), view=pager)
-    await step("📰 Reading the best web guides… (3/4)")
-    await fetch_pages(results, topic, n=5)
+    info["cover"] = cover
+    cover_job = asyncio.create_task(fill_cover(pager, info, web, None))
+    await step("📰 Searching from several angles (guides, the game's wiki, sources in its home language) and reading them… (3/4)")
+    results = await research(web, chat, name, topic, info.get("developer", ""), must=must)
 
     refs, ctx = [], []
-    for n, r in enumerate(results[:8], 1):
+    for n, r in enumerate(results, 1):
         refs.append(web_ref(n, r))
-        body = r.get("text") or r.get("snippet", "")
-        ctx.append(f"[{n}] {r['title']} ({domain(r['link'])}, {r.get('date') or 'undated'}):\n{body[:2200]}")
+        ctx.append(web_ctx(n, r))
 
     await step("✍️ Writing the answer… (4/4)")
     answer = ""
@@ -567,7 +700,7 @@ async def run_web(thread, status, step, question: str, q: dict, reason: str, cha
     pager.working = False
     pager.tab = "answer"
     pager.pos["answer"] = 0
-    await pager.refresh()
+    await finish_cover(pager, info, cover_job)
     try:
         await status.delete()
     except discord.HTTPException:
@@ -660,12 +793,14 @@ Cheat device codes (Game Genie, Action Replay, GameShark, raw RAM codes) ARE che
 and such codes are in the sources, give them with the device and the game region they are for.
 Prefer the code whose description matches the question best, and the USA/World version unless another region is named.
 Never claim a code does more than its description says.
+Sources in another language: translate what you use and put that language's flag (e.g. 🇯🇵) after each fact taken from them.
 If the sources don't answer it, say so plainly in one line. No more than 220 words. Plain text, short paragraphs or a short list.
 Answer in the language of the question."""
 
 WEB_ANSWER_PROMPT = ANSWER_PROMPT + """
 This game is NOT in our own bible: everything comes from the web sources. Start with one short line saying so.
 Only use sources about the exact version asked for (e.g. the 2026 remake, not the 1998 original) and say when they disagree.
+Some sources are in another language: translate what you use, and put that language's flag (e.g. 🇯🇵) after each fact taken from them.
 Pictures from an image search are already shown on the next pages (▶): never say there are no pictures, point to them instead."""
 
 
@@ -687,7 +822,11 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
         await run_web(thread, status, step, question, q, reason, chat, web)
         return
     await step(f"📖 Found **{game['title']}** ({game.get('year', '?')}). Reading the bible… (2/4 info, cheats, guides)")
-    info = await bible("game_info", {"id": game["id"]})
+    try:
+        info = await bible("game_info", {"id": game["id"]})
+    except Exception as e:
+        logger.warning(f"gamefaq: game_info failed: {e}")
+        info = {"title": game["title"], "first_release": str(game.get("year") or ""), "platforms": game.get("platforms") or []}
     cheats_args = {"id": game["id"], "query": q.get("topic", "")}
     if q.get("platform"):
         cheats_args["system"] = q["platform"]
@@ -713,13 +852,20 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     pager = Pager(overview_page(info))
     pager.pages = [working_page(info)] + guide_pages(info, guides) + cheat_pages(info, cheats)
     pager.message = await thread.send(embed=pager.render(), view=pager)
+    cover_job = asyncio.create_task(fill_cover(pager, info, web, game["id"]))
     await step(f"🌐 Bible pages are up. Searching the web for what's missing… (3/4)")
 
     web_results: List[dict] = []
     images: List[dict] = []
     if web is not None:
         query = f"{info['title']} {q.get('topic', '')}".strip()
-        got = await asyncio.gather(web.search(query, num_results=5),
+        thin = not (guides.get("excerpts") or cheats.get("sets"))
+        if thin:
+            await step("🌐 The bible has no guide for this yet. Searching from several angles "
+                       "(guides, the game's wiki, sources in its home language)… (3/4)")
+        search = (research(web, chat, info["title"], q.get("topic", ""), ", ".join(info.get("developers") or []))
+                  if thin else web.search(query, num_results=5))
+        got = await asyncio.gather(search,
                                    web_images(web, query, n=6) if q.get("wants_images") else asyncio.sleep(0, []),
                                    return_exceptions=True)
         if isinstance(got[0], list):
@@ -750,7 +896,7 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     for r in web_results:
         n += 1
         refs.append(web_ref(n, r))
-        ctx.append(f"[{n}] Web: {r['title']}\n{r.get('snippet', '')}")
+        ctx.append(web_ctx(n, r))
 
     await step("✍️ Writing the answer… (4/4)")
     answer = ""
@@ -775,7 +921,7 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     pager.working = False
     pager.tab = "answer"
     pager.pos["answer"] = 0  # always open on the answer
-    await pager.refresh()
+    await finish_cover(pager, info, cover_job)
     try:
         await status.delete()
     except discord.HTTPException:

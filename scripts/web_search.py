@@ -118,6 +118,12 @@ class WebSearch:
                 logger.error(f"Brave search error: {e}")
                 return []
 
+    async def search_lang(self, query: str, num_results: int, language: str) -> List[Dict[str, str]]:
+        """Search in one language (SearXNG only; other providers search normally)."""
+        if self.provider != "searxng":
+            return await self.search(query, num_results)
+        return await self._search_searxng(query, num_results, language=language)
+
     async def search_images(self, query: str, num_results: int = 8) -> List[Dict[str, str]]:
         """Image search (SearXNG only): title, link (the page), img (the picture)."""
         if self.provider != "searxng":
@@ -125,7 +131,7 @@ class WebSearch:
         return await self._search_searxng(query, num_results, category="images")
 
     async def _search_searxng(
-        self, query: str, num_results: int, category: str = ""
+        self, query: str, num_results: int, category: str = "", language: str = ""
     ) -> List[Dict[str, str]]:
         if not self.api_base:
             logger.error("SearXNG API base missing")
@@ -134,6 +140,8 @@ class WebSearch:
         params = {"q": query, "format": "json", "number_of_results": num_results}
         if category:
             params["categories"] = category
+        if language:
+            params["language"] = language
         async with aiohttp.ClientSession() as session:
             try:
                 async with session.get(url, params=params) as resp:
