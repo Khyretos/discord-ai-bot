@@ -117,6 +117,24 @@ class Channel(Sender):
         return Webhook(self.label)
 
 
+class TextChan(discord.TextChannel, Sender):
+    """A normal text channel (isinstance TextChannel) in a category."""
+
+    def __init__(self, cid, name, category):
+        self.id = cid
+        self.name = name
+        self.label = name
+        self._cat = type("Cat", (), {"name": category, "id": cid + 1})()
+
+    @property
+    def category(self):
+        return self._cat
+
+    @property
+    def category_id(self):
+        return self._cat.id
+
+
 class Thread(discord.Thread, Sender):
     """A discord.Thread subclass so isinstance checks in the bot pass."""
 
@@ -128,6 +146,7 @@ class Thread(discord.Thread, Sender):
         self._tags = [type("Tag", (), {"name": t})() for t in tags]
         self.label = f"{parent.name} > {name}"
         self._starter = None
+        self.owner_id = BOT_ID
 
     @property
     def parent(self):
@@ -168,6 +187,9 @@ class Message:
     async def create_thread(self, name, **kw):
         self.thread = Thread(self.channel, name)
         return self.thread
+
+
+BOT_ID = 4242
 
 
 def since(n):
@@ -257,6 +279,7 @@ async def test_chat_tools(kees):
         ("What is the newest Godot release candidate right now, and when did it come out?", "web search", "godot"),
         ("In Python, how do I sort a list of dicts by one key? Check Stack Overflow or the docs.", ("Stack Overflow",), "sort"),
         ("Look it up in the encyclopedia: where and when was Alan Turing born?", "offline Wikipedia", "1912"),
+        ("What is the best early-game food in Valheim?", "web search", "valheim"),
     ]
     for prompt, want_tool, want_word in cases:
         n = len(SENT)
@@ -352,11 +375,43 @@ async def test_roleplay(kees):
     check("two in-character replies", sum(1 for w, _ in out if " as " in w) >= 2)
 
 
+async def test_ask(kees):
+    bot.bot._connection.user = type("Me", (), {"id": BOT_ID, "bot": True})()
+
+    async def no_commands(message):  # fake messages can't go through discord.ext.commands
+        return None
+
+    bot.bot.process_commands = no_commands
+    general = TextChan(9101, "💬│general", "💬 KOMUNIDAD")
+    admin = TextChan(9201, "🔧│staff", "💻 Admin")
+    n = len(SENT)
+    await bot.on_message(Message(general, kees, "just chatting, no command"))
+    await bot.on_message(Message(admin, kees, "!ask what is 2+2?"))
+    check("!ask ignores plain messages and admin channels", len(SENT) == n)
+    t0 = time.time()
+    m = Message(general, kees, "!ask What is the newest stable Godot release?")
+    await bot.on_message(m)
+    out = since(n)
+    show(f"ASK ({time.time() - t0:.1f}s)", out)
+    th = m.thread
+    check("!ask opens a ❓ thread", th is not None and th.name.startswith("❓") and "!ask" not in th.name)
+    check("!ask answers in the thread with web search", any("🔧" in t and "web search" in t for _, t in out)
+          and all(w.startswith("💬│general >") for w, _ in out))
+    n2 = len(SENT)
+    await bot.on_message(Message(th, kees, "Thanks! And what is my question about, in three words?"))
+    out2 = since(n2)
+    show("ASK follow-up", out2)
+    check("!ask follow-up continues in the thread", "godot" in joined(out2))
+    n3 = len(SENT)
+    await bot.on_message(Message(general, kees, "!ask"))
+    check("empty !ask explains usage", any("!ask" in t for _, t in since(n3)))
+
+
 async def main():
     await setup()
     kees = User("Kees")
     only = set(filter(None, os.getenv("E2E_ONLY", "").split(",")))
-    tests = (test_chat, test_chat_tools, test_search, test_docs, test_roleplay)
+    tests = (test_chat, test_chat_tools, test_ask, test_search, test_docs, test_roleplay)
     for test in [t for t in tests if not only or t.__name__ in only]:
         try:
             await test(kees)

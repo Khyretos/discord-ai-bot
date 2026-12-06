@@ -1,0 +1,368 @@
+"""!gamefaq: answers game questions from the Gaming Bible (our own MCP server), fills
+gaps with a web search, and shows the result as paged embeds in a thread.
+
+Every page credits its source and shows dates: game release dates (IGDB), guide written
+and last-edit dates (StrategyWiki), cheat database revision (libretro), fetch dates.
+
+Settings:
+  FEATURE_GAMEFAQ      true/false (default true when GAMING_BIBLE_URL is set)
+  GAMING_BIBLE_URL     http://gaming-bible:8000/mcp
+  GAMING_BIBLE_TOKEN   bearer token (from .env, never logged)
+  GAMEFAQ_ALLOWED_IDS  extra channel ids where !gamefaq works even inside admin categories
+                       (e.g. a bot-testing channel), comma-separated
+"""
+
+import asyncio
+import json
+import logging
+import os
+import re
+from datetime import datetime, timezone
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+import discord
+
+from mcp_client import MCPClient
+
+logger = logging.getLogger(__name__)
+
+PREFIXES = ("!gamefaq", "!game-faq")
+THREAD_PREFIX = "🎮"
+ORANGE = 0xF3941F
+GREY = 0x5C5470
+DESC_MAX = 3500
+
+ALLOWED_IDS = {
+    int(x) for x in os.getenv("GAMEFAQ_ALLOWED_IDS", "").replace(" ", "").split(",") if x.isdigit()
+}
+
+_client: Optional[MCPClient] = None
+
+
+def enabled() -> bool:
+    if not os.getenv("GAMING_BIBLE_URL"):
+        return False
+    return os.getenv("FEATURE_GAMEFAQ", "true").lower() == "true"
+
+
+def client() -> MCPClient:
+    global _client
+    if _client is None:
+        _client = MCPClient("gaming-bible", os.environ["GAMING_BIBLE_URL"], os.getenv("GAMING_BIBLE_TOKEN", ""), timeout=120)
+    return _client
+
+
+def strip_prefix(text: str) -> Optional[str]:
+    """The question after the command, or None when the text is not a !gamefaq command."""
+    t = (text or "").strip()
+    low = t.lower()
+    for p in PREFIXES:
+        if low == p or low.startswith(p + " ") or low.startswith(p + "\n"):
+            return t[len(p):].strip()
+    return None
+
+
+async def bible(tool: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    res = await client().call_tool(tool, args, timeout=120)
+    if res["is_error"]:
+        raise RuntimeError(res["text"][:300])
+    return json.loads(res["text"]) if res["text"].strip().startswith("{") else {}
+
+
+def today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+# ---------------------------------------------------------------- understanding
+
+EXTRACT_PROMPT = """You read a question about a video game and return JSON only:
+{"game": "<game title as people write it>", "platform": "<console or system if named, else empty>", "topic": "<what they want, in a few words>", "wants_cheats": true|false, "wants_images": true|false}
+Examples:
+Q: how do you get 99 lives in contra?  -> {"game": "Contra", "platform": "", "topic": "99 lives", "wants_cheats": true, "wants_images": false}
+Q: ultimate digimon in digimon world 1 ps1 -> {"game": "Digimon World", "platform": "PlayStation", "topic": "how to get an ultimate digimon", "wants_cheats": false, "wants_images": false}
+Q: pictures of every gold skulltula in ocarina of time -> {"game": "The Legend of Zelda: Ocarina of Time", "platform": "", "topic": "gold skulltula locations", "wants_cheats": false, "wants_images": true}"""
+
+
+async def understand(question: str, chat: Callable[..., Awaitable[dict]]) -> Dict[str, Any]:
+    try:
+        r = await chat(
+            [{"role": "system", "content": EXTRACT_PROMPT}, {"role": "user", "content": "Q: " + question}],
+            max_tokens=150, temperature=0,
+        )
+        text = r["choices"][0]["message"]["content"]
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            d = json.loads(m.group(0))
+            if d.get("game"):
+                d.setdefault("topic", question)
+                return d
+    except Exception as e:
+        logger.warning(f"gamefaq: question parse failed: {e}")
+    return {"game": question, "platform": "", "topic": question, "wants_cheats": True, "wants_images": False}
+
+
+def pick_game(games: List[dict], platform: str, question: str = "") -> Optional[dict]:
+    if not games:
+        return None
+    years = {int(y) for y in re.findall(r"\b(19[7-9]\d|20[0-4]\d)\b", question)}
+    if years:
+        for g in games:
+            if g.get("year") in years:
+                return g
+    if platform:
+        p = platform.lower()
+        for g in games:
+            if any(p in x.lower() or x.lower() in p for x in g.get("platforms") or []):
+                return g
+    return games[0]
+
+
+# ---------------------------------------------------------------- pages
+
+def clip(text: str, n: int) -> str:
+    text = (text or "").strip()
+    if len(text) <= n:
+        return text
+    cut = text[:n]
+    nl = cut.rfind("\n")
+    if nl > n * 0.6:
+        cut = cut[:nl]
+    return cut.rstrip() + "\n…"
+
+
+def overview_page(info: dict) -> discord.Embed:
+    year = (info.get("first_release") or "")[:4]
+    title = info["title"] + (f" ({year})" if year else "")
+    e = discord.Embed(title=title, url=info.get("source", {}).get("url") or None,
+                      description=clip(info.get("summary", ""), 900), color=ORANGE)
+    if info.get("cover"):
+        e.set_thumbnail(url=info["cover"])
+    rel = info.get("releases") or []
+    if rel:
+        lines = []
+        for r in rel[:8]:
+            region = f" ({r['region'].replace('_', ' ').title()})" if r.get("region") else ""
+            lines.append(f"{r['date']} · {r['platform']}{region}")
+        e.add_field(name="Released", value="\n".join(lines)[:1024], inline=False)
+    if info.get("platforms"):
+        e.add_field(name="Platforms", value=", ".join(info["platforms"])[:1024], inline=False)
+    if info.get("genres"):
+        e.add_field(name="Genres", value=", ".join(info["genres"])[:1024], inline=True)
+    devs = ", ".join(info.get("developers") or [])
+    pubs = ", ".join(x for x in (info.get("publishers") or []) if x not in (info.get("developers") or []))
+    if devs:
+        e.add_field(name="Developer", value=devs[:1024], inline=True)
+    if pubs:
+        e.add_field(name="Publisher", value=pubs[:1024], inline=True)
+    if info.get("rating"):
+        e.add_field(name="Rating", value=f"{info['rating']}/100 (IGDB)", inline=True)
+    src = info.get("source", {})
+    e.set_footer(text=f"Game info and cover: IGDB · fetched {src.get('fetched', today())}")
+    return e
+
+
+def answer_page(info: dict, answer: str, refs: List[str]) -> discord.Embed:
+    e = discord.Embed(title=f"Answer · {info['title']}", description=clip(answer, DESC_MAX), color=ORANGE)
+    if refs:
+        e.add_field(name="Sources", value=clip("\n".join(refs), 1000), inline=False)
+    e.set_footer(text="Written by Loquendo AI from the sources listed · check codes on your own copy")
+    return e
+
+
+def cheat_pages(info: dict, cheats: dict) -> List[discord.Embed]:
+    sets = cheats.get("sets") or []
+    if not sets:
+        return []
+    src = cheats.get("source", {})
+    footer = (f"Codes: {src.get('name')} by {src.get('author')} · {src.get('licence')} · "
+              f"revision {src.get('version') or '?'} · imported {src.get('fetched')}")
+    pages, cur, size = [], None, 0
+    for s in sets[:12]:
+        lines = [f"{c['desc'] or 'code'}: {c['code']}" for c in s["codes"][:10]]
+        value = "```\n" + clip("\n".join(lines), 950) + "\n```"
+        name = f"{s['file']} · {s['device']}"[:256]
+        if cur is None or len(cur.fields) >= 4 or size + len(value) > 4500:
+            cur = discord.Embed(title=f"Cheat codes · {info['title']}", url=src.get("url"), color=ORANGE)
+            cur.set_footer(text=footer[:2048])
+            pages.append(cur)
+            size = 0
+        cur.add_field(name=name, value=value, inline=False)
+        size += len(value) + len(name)
+    return pages
+
+
+def guide_pages(info: dict, guides: dict) -> List[discord.Embed]:
+    out = []
+    for x in guides.get("excerpts") or []:
+        src = x["source"]
+        head = x["page"] + (f" › {x['heading']}" if x.get("heading") else "")
+        e = discord.Embed(title=head[:256], url=src.get("url"), description=clip(x["text"], DESC_MAX), color=ORANGE)
+        imgs = x.get("images") or []
+        if imgs:
+            e.set_image(url=imgs[0])
+        e.set_footer(text=(f"Guide: {src.get('author')} ({src.get('name')}) · {src.get('licence')} · "
+                           f"written {src.get('written') or '?'} · {src.get('version', '')} · fetched {src.get('fetched')}")[:2048])
+        out.append(e)
+    return out
+
+
+def web_page(info: dict, results: List[dict]) -> Optional[discord.Embed]:
+    if not results:
+        return None
+    lines = [f"**[{i}] [{r['title'][:90]}]({r['link']})**\n{clip(r.get('snippet', ''), 220)}" for i, r in enumerate(results, 1)]
+    e = discord.Embed(title=f"From the web · {info['title']}", description=clip("\n\n".join(lines), DESC_MAX), color=GREY)
+    e.set_footer(text=f"Web search (SearXNG) · fetched {today()} · each link credits its own author")
+    return e
+
+
+class Pager(discord.ui.View):
+    """Buttons to page through the embeds. Anyone in the thread can page."""
+
+    def __init__(self, pages: List[discord.Embed]):
+        super().__init__(timeout=3600)
+        self.pages = pages
+        self.index = 0
+        self.working = True
+        self.message: Optional[discord.Message] = None
+
+    def render(self) -> discord.Embed:
+        e = self.pages[self.index].copy()
+        total = f"{len(self.pages)}" if not self.working else f"{len(self.pages)}+, still working"
+        foot = e.footer.text or ""
+        e.set_footer(text=f"Page {self.index + 1} of {total} · {foot}"[:2048])
+        self.prev.disabled = self.index == 0
+        self.next.disabled = self.index >= len(self.pages) - 1
+        return e
+
+    async def refresh(self):
+        if self.message:
+            try:
+                await self.message.edit(embed=self.render(), view=self)
+            except discord.HTTPException as ex:
+                logger.warning(f"gamefaq: edit failed: {ex}")
+
+    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
+    async def prev(self, interaction: discord.Interaction, _):
+        self.index = max(0, self.index - 1)
+        await interaction.response.edit_message(embed=self.render(), view=self)
+
+    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
+    async def next(self, interaction: discord.Interaction, _):
+        self.index = min(len(self.pages) - 1, self.index + 1)
+        await interaction.response.edit_message(embed=self.render(), view=self)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
+# ---------------------------------------------------------------- the flow
+
+ANSWER_PROMPT = """You answer a video game question for a Discord server. Use ONLY the numbered sources below.
+Cite sources inline like [1]. Be concrete: give the button inputs, codes, steps or locations the sources give.
+If the sources don't answer it, say so plainly in one line. No more than 220 words. Plain text, short paragraphs or a short list.
+Answer in the language of the question."""
+
+
+async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitable[dict]], web) -> None:
+    status = await thread.send(embed=discord.Embed(
+        description="🔎 Looking it up in the Gaming Bible… (1/4 finding the game)", color=GREY))
+
+    async def step(text: str):
+        try:
+            await status.edit(embed=discord.Embed(description=text, color=GREY))
+        except discord.HTTPException:
+            pass
+
+    q = await understand(question, chat)
+    found = await bible("search_game", {"query": q["game"]})
+    game = pick_game(found.get("games") or [], q.get("platform", ""), question)
+    if not game:
+        await step(f"I couldn't find a game called **{q['game']}** in IGDB. Try the exact title.")
+        return
+    await step(f"📖 Found **{game['title']}** ({game.get('year', '?')}). Reading the bible… (2/4 info, cheats, guides)")
+    info = await bible("game_info", {"id": game["id"]})
+    cheats_args = {"id": game["id"], "query": q.get("topic", "")}
+    if q.get("platform"):
+        cheats_args["system"] = q["platform"]
+    results = await asyncio.gather(
+        bible("cheats", cheats_args),
+        bible("guides", {"id": game["id"], "query": q.get("topic", "")}),
+        return_exceptions=True,
+    )
+    cheats = results[0] if isinstance(results[0], dict) else {}
+    if not cheats.get("sets") and q.get("platform"):
+        # Platform names vary; try all platforms of the game.
+        try:
+            cheats = await bible("cheats", {"id": game["id"], "query": q.get("topic", "")})
+        except Exception:
+            pass
+    guides = results[1] if isinstance(results[1], dict) else {}
+    for r in results:
+        if isinstance(r, Exception):
+            logger.warning(f"gamefaq: bible call failed: {r}")
+
+    pages: List[discord.Embed] = [overview_page(info)]
+    pages += guide_pages(info, guides)
+    pages += cheat_pages(info, cheats)
+    pager = Pager(pages)
+    pager.message = await thread.send(embed=pager.render(), view=pager)
+    await step(f"🌐 Bible pages are up. Searching the web for what's missing… (3/4)")
+
+    web_results: List[dict] = []
+    if web is not None:
+        try:
+            web_results = await web.search(f"{info['title']} {q.get('topic', '')}".strip(), num_results=5)
+        except Exception as e:
+            logger.warning(f"gamefaq: web search failed: {e}")
+
+    # Numbered sources for the written answer.
+    refs, ctx = [], []
+    n = 0
+    for x in (guides.get("excerpts") or []):
+        n += 1
+        s = x["source"]
+        refs.append(f"[{n}] [{x['page']}]({s['url']}) · {s['author']} · written {s.get('written') or '?'}")
+        ctx.append(f"[{n}] Guide {x['page']} / {x.get('heading', '')}:\n{x['text'][:1800]}")
+    if cheats.get("sets"):
+        n += 1
+        s = cheats["source"]
+        refs.append(f"[{n}] [libretro cheat database]({s['url']}) · {s['licence']}")
+        lines = []
+        for cs in cheats["sets"][:6]:
+            lines += [f"{cs['file']} ({cs['device']}): {c['desc']} = {c['code']}" for c in cs["codes"][:6]]
+        ctx.append(f"[{n}] Cheat codes:\n" + "\n".join(lines))
+    for r in web_results:
+        n += 1
+        refs.append(f"[{n}] [{r['title'][:80]}]({r['link']})")
+        ctx.append(f"[{n}] Web: {r['title']}\n{r.get('snippet', '')}")
+
+    await step("✍️ Writing the answer… (4/4)")
+    answer = ""
+    if ctx:
+        try:
+            r = await chat([
+                {"role": "system", "content": ANSWER_PROMPT},
+                {"role": "user", "content": f"Game: {info['title']} ({(info.get('first_release') or '')[:4]})\n"
+                                             f"Question: {question}\n\nSources:\n" + "\n\n".join(ctx)},
+            ], max_tokens=600, temperature=0.3)
+            answer = r["choices"][0]["message"]["content"].strip()
+        except Exception as e:
+            logger.warning(f"gamefaq: answer failed: {e}")
+    if not answer:
+        answer = "I couldn't write an answer this time, but the pages below hold what the bible and the web have."
+
+    pager.pages.insert(1, answer_page(info, answer, refs))
+    wp = web_page(info, web_results)
+    if wp:
+        pager.pages.append(wp)
+    pager.working = False
+    pager.index = 1  # open on the answer
+    await pager.refresh()
+    try:
+        await status.delete()
+    except discord.HTTPException:
+        pass
