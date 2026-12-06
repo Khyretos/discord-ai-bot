@@ -118,14 +118,30 @@ class WebSearch:
                 logger.error(f"Brave search error: {e}")
                 return []
 
+    async def search_lang(self, query: str, num_results: int, language: str) -> List[Dict[str, str]]:
+        """Search in one language (SearXNG only; other providers search normally)."""
+        if self.provider != "searxng":
+            return await self.search(query, num_results)
+        return await self._search_searxng(query, num_results, language=language)
+
+    async def search_images(self, query: str, num_results: int = 8) -> List[Dict[str, str]]:
+        """Image search (SearXNG only): title, link (the page), img (the picture)."""
+        if self.provider != "searxng":
+            return []
+        return await self._search_searxng(query, num_results, category="images")
+
     async def _search_searxng(
-        self, query: str, num_results: int
+        self, query: str, num_results: int, category: str = "", language: str = ""
     ) -> List[Dict[str, str]]:
         if not self.api_base:
             logger.error("SearXNG API base missing")
             return []
         url = self.api_base.rstrip("/") + "/search"
         params = {"q": query, "format": "json", "number_of_results": num_results}
+        if category:
+            params["categories"] = category
+        if language:
+            params["language"] = language
         async with aiohttp.ClientSession() as session:
             try:
                 async with session.get(url, params=params) as resp:
@@ -137,14 +153,19 @@ class WebSearch:
                     data = await resp.json()
                     results = data.get("results", [])
                     formatted = []
+                    if category == "images":
+                        results = [r for r in results if r.get("img_src")]
                     for item in results[:num_results]:
-                        formatted.append(
-                            {
-                                "title": item.get("title", ""),
-                                "snippet": item.get("content", ""),
-                                "link": item.get("url", ""),
-                            }
-                        )
+                        row = {
+                            "title": item.get("title", ""),
+                            "snippet": item.get("content", ""),
+                            "link": item.get("url", ""),
+                        }
+                        if item.get("publishedDate"):
+                            row["date"] = str(item["publishedDate"])[:10]
+                        if item.get("img_src"):
+                            row["img"] = item["img_src"]
+                        formatted.append(row)
                     return formatted
             except Exception as e:
                 logger.error(f"SearXNG search error: {e}")
