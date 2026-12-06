@@ -2704,13 +2704,56 @@ async def answer_in_ai_thread(
         )
 
 
+ROUTER_PROMPT = (
+    "Decide if the user's last message needs a lookup before answering.\n"
+    "Tools:\n"
+    "- web: news, recent events, releases, prices, people, anything that changes\n"
+    "- code: programming, software, commands, APIs, errors\n"
+    "- wiki: encyclopedic facts: history, science, geography, biographies, definitions\n"
+    "- none: greetings, small talk, opinions, jokes, creative writing, questions "
+    "about this conversation\n"
+    'Reply with JSON only: {"tool": "web|code|wiki|none", "query": "short search terms"}'
+)
+ROUTED_TOOLS = {"web": "web_search", "code": "code_search", "wiki": "wiki_search"}
+
+
+async def route_tool(messages):
+    """Returns (tool name, args) when a lookup is needed, else None."""
+    last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    if not last:
+        return None
+    text = last["content"]
+    if isinstance(text, list):
+        text = " ".join(p.get("text", "") for p in text if p.get("type") == "text")
+    if len(text.strip()) < 8:
+        return None
+    try:
+        r = await chat_completion(
+            [{"role": "system", "content": ROUTER_PROMPT},
+             {"role": "user", "content": text[:2000]}],
+            temperature=0,
+            max_tokens=60,
+        )
+        raw = r["choices"][0]["message"].get("content") or ""
+        data = json.loads(raw[raw.find("{"): raw.rfind("}") + 1])
+    except Exception as e:
+        logger.debug(f"Tool router gave no decision: {e}")
+        return None
+    tool = ROUTED_TOOLS.get(str(data.get("tool", "")).lower())
+    query = str(data.get("query") or "").strip()[:200]
+    if not tool or not query or tool not in chat_tools.offered():
+        return None
+    logger.info(f"Tool router: {tool}")
+    return tool, {"query": query}
+
+
 async def run_tool_loop(messages, user_id, thread, used_tools, web_results, files) -> str:
     """Let the model call tools for up to CHAT_TOOL_MAX_ROUNDS rounds."""
 
     async def notify(text):
         await thread.send(text)
 
-    for _ in range(CHAT_TOOL_MAX_ROUNDS):
+    for round_no in range(CHAT_TOOL_MAX_ROUNDS):
         response = await chat_completion(
             messages,
             temperature=0.6,
@@ -2720,6 +2763,17 @@ async def run_tool_loop(messages, user_id, thread, used_tools, web_results, file
         )
         msg = response["choices"][0]["message"]
         calls = msg.get("tool_calls") or []
+        if not calls and round_no == 0:
+            # The model often answers from memory. A short routing call decides
+            # whether a lookup is needed; if so, the bot runs it for the model.
+            routed = await route_tool(messages)
+            if routed:
+                calls = [{
+                    "id": "route_1",
+                    "type": "function",
+                    "function": {"name": routed[0], "arguments": json.dumps(routed[1])},
+                }]
+                msg = {"content": ""}
         if not calls:
             return msg.get("content") or ""
         calls = calls[:2]

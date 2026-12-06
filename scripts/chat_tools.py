@@ -159,7 +159,11 @@ class ChatTools:
                     continue
                 if tname not in self.allow:
                     continue
+                # Other allowlisted tools are callable but not offered by default:
+                # a 9B model picks far better from three simple tools.
                 self.tool_server[tname] = name.strip()
+                if os.getenv("CHAT_TOOLS_OFFER_RAW", "false").lower() != "true":
+                    continue
                 self.schemas.append(
                     {
                         "type": "function",
@@ -174,6 +178,9 @@ class ChatTools:
         logger.info(
             "Chat tools: " + ", ".join(s["function"]["name"] for s in self.schemas)
         )
+
+    def offered(self) -> List[str]:
+        return [s["function"]["name"] for s in self.schemas]
 
     def friendly(self, name: str) -> str:
         return FRIENDLY.get(name, name)
