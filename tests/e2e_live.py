@@ -376,6 +376,11 @@ async def test_roleplay(kees):
 
 async def test_ask(kees):
     bot.bot._connection.user = type("Me", (), {"id": BOT_ID, "bot": True})()
+
+    async def no_commands(message):  # fake messages can't go through discord.ext.commands
+        return None
+
+    bot.bot.process_commands = no_commands
     general = TextChan(9101, "💬│general", "💬 KOMUNIDAD")
     admin = TextChan(9201, "🔧│staff", "💻 Admin")
     n = len(SENT)
