@@ -1,620 +1,2501 @@
-"""
-This file contains the implementation of a Discord bot that can generate text and images based on user input using OpenWebUI API.
-The bot has commands to ask questions, get the name of the currently loaded language model, and generate images based on prompts.
-The bot's functionality is provided through a Discord bot using the discord and discord.app_commands libraries.
-The bot fetches chat history, removes mentions and bot messages, and sends responses based on user commands.
-The responses can be text or images, depending on the user's input and the bot's configuration.
-The bot also handles events such as ready, disconnect, and resume to maintain its connection and respond to user messages.
-The implementation utilizes classes, methods, and tools to handle text and image processing, including the chat request and response functions.
-Error handling and logging are implemented to ensure efficient and reliable operation of the bot.
-"""
-
+import asyncio
 import base64
+import html
 import json
 import logging
 import os
 import re
+import shutil
+import sqlite3
+import stat
+from collections import Counter
+from datetime import datetime
 from io import BytesIO
+from logging.handlers import RotatingFileHandler
+from typing import Any, Dict, List, Optional, Set
 
 import aiohttp
 import discord
-import requests
+import tiktoken
+
+# Local modules
+from character_parser import build_roleplay_system_prompt, extract_character_card
+from classifier import ResponseClassifier
+from conversation_store import ConversationStore
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+from image_gen import StableDiffusionClient
+from model_styles import apply_style_to_messages, format_system_prompt
+from openai_client import OpenAIClient
 from pagination import Pagination
+from rag_engine import RAGEngine
+from reranker import Reranker
+from web_search import WebSearch
+
+# Optional modules (with fallback)
+try:
+    from tts_client import TTSClient
+except ImportError:
+    TTSClient = None
+
+try:
+    from memory_manager import MemoryManager
+except ImportError:
+    MemoryManager = None
+
+try:
+    from emotion_detector import EmotionDetector
+except ImportError:
+    EmotionDetector = None
+
+try:
+    from action_detector import ActionDetector
+except ImportError:
+    ActionDetector = None
+
+# Import default prompts
+import prompts as default_prompts
+
+# Determine script directory for absolute paths
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+
+ROLEPLAY_MODEL_STYLE = os.getenv("ROLEPLAY_MODEL_STYLE", "default").lower()
+
+# Set Hugging Face cache to our models folder
+os.environ["TRANSFORMERS_CACHE"] = os.path.join(SCRIPT_DIR, "models")
 
 # Load environment variables
 load_dotenv()
 
-# Get environment variables
+# ==================== Environment Variables ====================
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
-OPENWEBUI_API_KEY = os.getenv("OPENWEBUI_API_KEY")
-OPENWEBUI_API_BASE = os.getenv("OPENWEBUI_API_BASE")
-MODEL_NAME = os.getenv("MODEL_NAME")
+OPENAI_API_BASE = os.getenv("OPENAI_API_BASE", "https://api.openai.com/v1")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4")
+SD_API_BASE = os.getenv("SD_API_BASE")
+SD_API_KEY = os.getenv("SD_API_KEY", "")
+CHROMA_PERSIST_DIR = os.getenv("CHROMA_PERSIST_DIR", "./databases/chroma_data")
+FORUM_CHANNEL_ID = os.getenv("FORUM_CHANNEL_ID")
+if FORUM_CHANNEL_ID:
+    FORUM_CHANNEL_ID = int(FORUM_CHANNEL_ID)
+CONVERSATION_DB_PATH = os.getenv("CONVERSATION_DB_PATH", "./databases/conversations.db")
+ROLEPLAY_MODEL = os.getenv("ROLEPLAY_MODEL", OPENAI_MODEL)
+RESET_DATABASE_ON_START = (
+    os.getenv("RESET_DATABASE_ON_START", "false").lower() == "true"
+)
+RESET_CHROMA_ON_START = os.getenv("RESET_CHROMA_ON_START", "false").lower() == "true"
+TTS_API_BASE = os.getenv("TTS_API_BASE")
+TTS_API_KEY = os.getenv("TTS_API_KEY")
+TTS_MODEL = os.getenv("TTS_MODEL", "default")
+EMOTION_MODEL_PATH = os.getenv("EMOTION_MODEL_PATH", "./models/bert-emotion")
+MEMORY_COLLECTION = os.getenv("MEMORY_COLLECTION", "conversation_memory")
+MEMORY_PERSIST_DIR = os.getenv("MEMORY_PERSIST_DIR", "./databases/memory_db")
+VERBOSE_LOGGING = os.getenv("VERBOSE_LOGGING", "false").lower() == "true"
+ENABLE_NARRATOR = os.getenv("ENABLE_NARRATOR", "true").lower() == "true"
+ENABLE_SELF_REVIEW = os.getenv("ENABLE_SELF_REVIEW", "true").lower() == "true"
+ENABLE_EMBEDDER = os.getenv("ENABLE_EMBEDDER", "true").lower() == "true"
+ENABLE_RERANKER = os.getenv("ENABLE_RERANKER", "false").lower() == "true"
+ENABLE_DIALOGUE_SPLIT = os.getenv("ENABLE_DIALOGUE_SPLIT", "true").lower() == "true"
+ACTION_DETECTOR_ENABLED = os.getenv("ACTION_DETECTOR_ENABLED", "true").lower() == "true"
+ACTION_DETECTOR_MODEL_PATH = os.getenv(
+    "ACTION_DETECTOR_MODEL_PATH", "./models/actionbert"
+)
 
-# Initialize logger
-# TODO: define more logging types
-logger = logging.getLogger("discord.gateway")
+CLASSIFIER_ENABLED = os.getenv("CLASSIFIER_ENABLED", "false").lower() == "true"
+CLASSIFIER_PROVIDER = os.getenv("CLASSIFIER_PROVIDER", "sentence-transformers")
+CLASSIFIER_MODEL = os.getenv("CLASSIFIER_MODEL", "cross-encoder/nli-deberta-v3-small")
+CLASSIFIER_API_BASE = os.getenv("CLASSIFIER_API_BASE")
+CLASSIFIER_API_KEY = os.getenv("CLASSIFIER_API_KEY")
+CLASSIFIER_THRESHOLD = float(os.getenv("CLASSIFIER_THRESHOLD", "0.8"))
+
+
+# Convert relative paths to absolute based on script directory
+def make_abs(path):
+    if not os.path.isabs(path):
+        return os.path.join(SCRIPT_DIR, path)
+    return path
+
+
+CONVERSATION_DB_PATH = make_abs(CONVERSATION_DB_PATH)
+CHROMA_PERSIST_DIR = make_abs(CHROMA_PERSIST_DIR)
+MEMORY_PERSIST_DIR = make_abs(MEMORY_PERSIST_DIR)
+EMOTION_MODEL_PATH = make_abs(EMOTION_MODEL_PATH)
+ACTION_DETECTOR_MODEL_PATH = make_abs(ACTION_DETECTOR_MODEL_PATH)
+
+# Ensure database directories exist
+os.makedirs(os.path.dirname(CONVERSATION_DB_PATH), exist_ok=True)
+os.makedirs(CHROMA_PERSIST_DIR, exist_ok=True)
+os.makedirs(MEMORY_PERSIST_DIR, exist_ok=True)
+
+# ==================== Logging Configuration ====================
+log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+date_format = "%Y-%m-%d %H:%M:%S"
+
+try:
+    import colorlog
+
+    HAS_COLORLOG = True
+except ImportError:
+    HAS_COLORLOG = False
+
+file_handler = RotatingFileHandler(
+    os.path.join(SCRIPT_DIR, "bot.log"),
+    maxBytes=10 * 1024 * 1024,
+    backupCount=5,
+    encoding="utf-8",
+)
+file_handler.setFormatter(logging.Formatter(log_format, date_format))
+file_handler.setLevel(logging.DEBUG)
+
+if HAS_COLORLOG:
+    console_format = colorlog.ColoredFormatter(
+        "%(log_color)s%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt=date_format,
+        log_colors={
+            "DEBUG": "cyan",
+            "INFO": "green",
+            "WARNING": "yellow",
+            "ERROR": "red",
+            "CRITICAL": "red,bg_white",
+        },
+    )
+else:
+    console_format = logging.Formatter(log_format, date_format)
+
+console_handler = logging.StreamHandler()
+console_handler.setFormatter(console_format)
+console_handler.setLevel(logging.DEBUG if VERBOSE_LOGGING else logging.INFO)
+
+root_logger = logging.getLogger()
+root_logger.setLevel(logging.DEBUG)
+root_logger.addHandler(console_handler)
+root_logger.addHandler(file_handler)
+
 logging.getLogger("discord").setLevel(logging.WARNING)
+logging.getLogger("discord.gateway").setLevel(logging.WARNING)
 logging.getLogger("aiohttp.client").setLevel(logging.ERROR)
 
+logger = logging.getLogger(__name__)
 
-# Initialize Discord bot
+# ==================== Bot Setup ====================
 intents = discord.Intents.default()
 intents.message_content = True
 intents.messages = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-# Message history cache
-channel_history = {}
+# ==================== Global Clients ====================
+openai_client: Optional[OpenAIClient] = None
+rag_engine: Optional[RAGEngine] = None
+sd_client: Optional[StableDiffusionClient] = None
+web_search: Optional[WebSearch] = None
+tts_client: Optional[TTSClient] = None
+memory_manager: Optional[MemoryManager] = None
+emotion_detector: Optional[EmotionDetector] = None
+action_detector: Optional[ActionDetector] = None
+conv_store: ConversationStore = None
+reranker: Optional[Reranker] = None
+
+# Global prompts dictionary (loaded from DB)
+PROMPTS: Dict[str, str] = {}
+
+classifier: Optional[ResponseClassifier] = None
+
+# ==================== In‑Memory Storage ====================
+conversation_history: Dict[int, List[dict]] = {}
+thread_types: Dict[int, str] = {}
+roleplay_model_override: Dict[int, str] = {}
+thread_character_data: Dict[int, Dict[str, Any]] = {}
+thread_webhooks: Dict[int, discord.Webhook] = {}
+
+# Simple message deduplication
+processed_messages: Set[int] = set()
+
+# ==================== Helper Functions ====================
 
 
-@bot.command(name="update")
-@commands.is_owner()  # Restrict to bot owner to prevent misuse
-async def sync(ctx: commands.Context):
-    """Sync application commands globally."""
-    await ctx.bot.tree.sync()
-    await ctx.send("Application commands synchronized!")
+def strip_html(text: str) -> str:
+    """Remove HTML tags and unescape entities."""
+    if not text:
+        return text
+    import html
+
+    # First unescape (e.g., &lt; becomes <)
+    text = html.unescape(text)
+    # Then remove all tags
+    text = re.sub(r"<[^>]+>", "", text)
+    # Collapse multiple spaces
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def extract_dialogue_and_action_fallback(text: str) -> tuple:
+    """Fallback method for when action detector is disabled."""
+    quoted_parts = re.findall(r'"([^"]*)"', text)
+    dialogue = " ".join(quoted_parts).strip()
+    action = re.sub(r'"[^"]*"', "", text).strip()
+    action = re.sub(r"\s+", " ", action).strip()
+    return dialogue, action
+
+
+def extract_dialogue_and_action(text: str) -> tuple:
+    """Use action detector if available, else fallback."""
+    if action_detector is not None:
+        segments = action_detector.extract_segments(text)
+        dialogue_parts = []
+        action_parts = []
+        for seg in segments:
+            if seg["type"] == "say":
+                dialogue_parts.append(seg["content"])
+            else:
+                action_parts.append(seg["content"])
+        dialogue = " ".join(dialogue_parts)
+        action = " ".join(action_parts)
+        return dialogue, action
+    return extract_dialogue_and_action_fallback(text)
+
+
+def has_tag(thread: discord.Thread, tag_name: str) -> bool:
+    return any(tag.name.lower() == tag_name.lower() for tag in thread.applied_tags)
 
 
 def is_empty_or_null(string) -> bool:
-    """
-    Checks if the provided string is either None or an empty string.
+    return string is None or string == ""
 
-    Args:
-        string (str): The string to check.
 
-    Returns:
-        bool: True if the string is None or empty, False otherwise.
-    """
-    if string is None or string == "":
+def split_string_into_chunks(text: str, max_size: int) -> list[str]:
+    return [text[i : i + max_size] for i in range(0, len(text), max_size)]
+
+
+def format_roleplay_message(text: str) -> str:
+    text = text.strip()
+    match = re.fullmatch(r"\s*(\*+)(.*?)\1\s*", text, re.DOTALL)
+    if match:
+        return match.group(2).strip()
+    return text
+
+
+def extract_thought_and_answer(input_string: str) -> list[str]:
+    pattern = r"<think>(.*?)</think>"
+    thoughts = re.findall(pattern, input_string, re.DOTALL)
+    answer = re.sub(pattern, "", input_string).strip()
+    return [answer, thoughts[0] if thoughts else ""]
+
+
+def get_color_for_emotion(emotion_label: str) -> int:
+    emotion_colors = {
+        "Happiness": 0xFFD700,
+        "Sadness": 0x1E90FF,
+        "Anger": 0xFF4500,
+        "Love": 0xFF69B4,
+        "Fear": 0x800080,
+        "Surprise": 0xFFA500,
+        "Disgust": 0x228B22,
+        "Shame": 0x808080,
+        "Guilt": 0x808080,
+        "Confusion": 0x9932CC,
+        "Desire": 0xFF1493,
+        "Sarcasm": 0x2F4F4F,
+        "Neutral": 0xA9A9A9,
+    }
+    return emotion_colors.get(emotion_label, 0x00AEEF)
+
+
+def build_sources_embeds(search_results: list, rag_chunks: list) -> List[discord.Embed]:
+    """Build embeds for sources, ensuring each embed stays under 6000 total size."""
+    embeds = []
+    current_embed = discord.Embed(
+        title="Sources", color=0x00AEEF, timestamp=datetime.utcnow()
+    )
+    field_count = 0
+    BASE_SIZE = 200
+    current_size = BASE_SIZE
+
+    def add_field_to_embed(embed, name, value):
+        nonlocal field_count, current_size
+        field_size = len(name) + len(value) + 100
+        if current_size + field_size > 6000 or field_count >= 25:
+            embeds.append(embed)
+            embed = discord.Embed(
+                title="Sources (continued)", color=0x00AEEF, timestamp=datetime.utcnow()
+            )
+            current_size = BASE_SIZE
+            field_count = 0
+        embed.add_field(name=name, value=value, inline=False)
+        current_size += field_size
+        field_count += 1
+        return embed
+
+    for res in search_results:
+        title = res.get("title", "Untitled")[:256]
+        summary = res.get("snippet", "No summary")
+        link = res.get("link", "")
+        remaining = 1024
+        link_text = f"\n[🔗 Source]({link})" if link else ""
+        remaining -= len(link_text)
+        if len(summary) > remaining:
+            summary = summary[: remaining - 3] + "…"
+        value = summary + link_text
+        if len(value) > 1024:
+            value = value[:1021] + "…"
+        current_embed = add_field_to_embed(current_embed, title, value)
+
+    for i, chunk in enumerate(rag_chunks):
+        chunk_preview = chunk[:1021] + ("…" if len(chunk) > 1021 else "")
+        name = f"📄 Document {i + 1}"
+        current_embed = add_field_to_embed(current_embed, name, chunk_preview)
+
+    if field_count > 0:
+        embeds.append(current_embed)
+    return embeds
+
+
+def format_sources(search_results: list, rag_chunks: list) -> str:
+    lines = []
+    if search_results:
+        lines.append("**Web Search Sources:**")
+        for i, res in enumerate(search_results, 1):
+            lines.append(f"{i}. [{res['title']}]({res['link']})")
+            if res.get("snippet"):
+                lines.append(f"   > {res['snippet']}")
+    if rag_chunks:
+        lines.append("**Document Sources:**")
+        for i, chunk in enumerate(rag_chunks, 1):
+            snippet = chunk[:200] + "..." if len(chunk) > 200 else chunk
+            lines.append(f"{i}. {snippet}")
+    return "\n".join(lines) if lines else "No sources used."
+
+
+async def show_generated_answer(
+    interaction: discord.Interaction,
+    title: str,
+    answer_list: list[str],
+    think_list: list[str],
+    prompt: str,
+):
+    async def get_page(page: int):
+        emb = discord.Embed(title=title, description="")
+        amount_of_pages = max(len(answer_list), len(think_list))
+        offset = page - 1
+        if offset < len(answer_list):
+            emb.description += f"{answer_list[offset]}\n"
+        if think_list and offset < len(think_list):
+            current_part = (
+                f" (Part {offset + 1} of {amount_of_pages})"
+                if amount_of_pages > 1
+                else ""
+            )
+            emb.add_field(
+                name=f"Thought process{current_part}",
+                value=f"{think_list[offset]}\n",
+                inline=False,
+            )
+        emb.add_field(name="Question", value=prompt, inline=False)
+        if amount_of_pages > 1:
+            emb.set_footer(text=f"Page {page} from {amount_of_pages}")
+        return emb, amount_of_pages
+
+    await Pagination(
+        interaction, get_page, generate_question_response, logger
+    ).navegate()
+
+
+# ==================== AI‑Powered Helpers ====================
+
+
+def is_analysis_response(text: str) -> bool:
+    text_lower = text.lower()
+    analysis_phrases = [
+        "the response is",
+        "the character's",
+        "it accurately portrays",
+        "the dialogue",
+        "the tone is",
+        "well‑written",
+        "this response",
+        "the text",
+        "the passage",
+        "the writing",
+        "the author",
+    ]
+    if any(phrase in text_lower for phrase in analysis_phrases):
         return True
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list) and all(isinstance(item, dict) for item in parsed):
+            return True
+    except:
+        pass
     return False
 
 
-@bot.tree.command(name="test_message", description="worst case scenario test message")
-async def show(interaction: discord.Interaction):
+def has_repetition(text: str, threshold: int = 3) -> bool:
     """
-    Responds to a user interaction with the worst case scenario type of message
+    Detect if any sentence is repeated more than `threshold` times.
+    Splits text by sentence boundaries and counts occurrences.
     """
-    await interaction.response.defer()
-    think_list = split_string_into_chunks(
-        "<think>\r\nOkay, the user is asking why I can't explain Warframe's mechanics and data well. Let me start by understanding their situation. They might be a player encountering issues, maybe a new or returning player struggling with game mechanics. Their frustration could stem from not finding clear explanations, affecting their gameplay experience.\r\n\r\nFirst, I need to acknowledge their frustration. It's important to validate their feelings. Then, explain the limitations: Warframe's complexity and my AI constraints. The game has vast content with constant updates, making it hard to keep up. Also, Warframe's unique mechanics, like the Void, Warframes, and weapons, are interconnected in ways that require deep gameplay understanding, which I don't have firsthand.\r\n\r\nI should break down the reasons clearly. Mention the game's scale, the dynamic nature of updates, and the lack of official data. Highlight that my knowledge is based on community sources, which can be outdated. Emphasize that I can't access real-time data or the game's backend.\r\n\r\nNext, offer solutions. Suggest specific resources like the official wiki, forums, and guides. Provide examples of how to navigate those resources. Also, ask them to specify what they're struggling with so I can give targeted advice. Maybe they need help with a particular mechanic, like Void traversal or weapon builds. Tailoring the response to their specific question would be more helpful.\r\n\r\nCheck if there's an unspoken need. They might be looking for a way to improve their gameplay or troubleshoot a bug. They could be new and overwhelmed, or a veteran needing help with a new update. Understanding their exact issue would help provide a better answer. Encourage them to share details so I can assist more effectively.\r\n\r\nFinally, reassure them that while I can't replace in-game guides, I can help point them to the right resources. Offer to summarize key points or help them interpret existing guides. Make sure the tone is supportive and encouraging, showing willingness to help them succeed in Warframe.</think>",
-        1024,
-    )
-    awnser_list = split_string_into_chunks(
-        '\r\n\r\nEntiendo tu frustraci\u00f3n. Warframe es un juego extremadamente complejo y din\u00e1mico, y explicar sus mec\u00e1nicas y datos con precisi\u00f3n requiere una profundidad de conocimiento que yo, como modelo de lenguaje, no poseo de forma directa. Aqu\u00ed explico las razones y c\u00f3mo puedo ayudarte mejor:\r\n\r\n**\u00bfPor qu\u00e9 no puedo explicar bien mec\u00e1nicas/datos de Warframe?**\r\n\r\n1.  **La Escala y la Complejidad:** Warframe tiene una base de conocimiento *inmensa*. Incluye:\r\n    *   **M\u00faltiples sistemas interconectados:** Void (traves\u00eda, recursos, misiones), Warframes (cada uno con habilidades \u00fanicas), Armas (categor\u00edas, modos, bal\u00edstica), Modificadores (modos de combate, habilidades), Misiones (deportes, misiones secundarias, misiones del Void), Cultivos, Fabricaci\u00f3n, etc.\r\n    *   **Constante actualizaci\u00f3n:** El juego evoluciona constantemente con nuevos Warframes, Armas, Misiones, Modificadores y ajustes mec\u00e1nicos. Lo que escribo hoy podr\u00eda ya estar obsoleto ma\u00f1ana.\r\n    *   **Interdependencia:** Mec\u00e1nicas no funcionan de forma aislada. Por ejemplo, la eficacia de un Warframe depende de su habilidad, el modo de combate activo, el tipo de arma, y hasta el estado del Void en el que se combate.\r\n\r\n2.  **Limitaciones de mi conocimiento:** No tengo acceso directo al c\u00f3digo fuente del juego, a bases de datos en tiempo real, ni a las actualizaciones de desarrolladores. Mi conocimiento se basa en:\r\n    *   **Informaci\u00f3n publicada oficialmente:** Sitio web de Warframe, Warframe Wiki (actualizado por la comunidad), Discord y Discord Bot, Twitter de Warframe, etc.\r\n    *   **Contenido de la comunidad:** Foros (Reddit, Warframe Forums), videos (YouTube, Twitch), gu\u00edas y an\u00e1lisis de jugadores expertos.\r\n    *   **Mi propia experiencia:** Algunos usuarios me comparten sus propias experiencias, pero esto puede ser subjetivo y no siempre representativo.\r\n\r\n3.  **Riesgo de inexactitud:** Dado que mi conocimiento proviene de m\u00faltiples fuentes y se actualiza a trav\u00e9s de entrenamiento (sin actualizaciones en tiempo real), es posible que:\r\n    *   **Los datos sean obsoletos:** Un dato que escribo hoy podr\u00eda ya estar desactualizado tras una actualizaci\u00f3n.\r\n    *   **Los detalles est\u00e9n incompletos o incorrectos:** Especialmente para mec\u00e1nicas complejas o nuevas, donde la comunidad a\u00fan est\u00e1 analizando.\r\n    *   **Fallos en la comprensi\u00f3n:** Algunas mec\u00e1nicas son tan abstractas o interdependientemente complejas que pueden ser malinterpretadas o explicadas de manera inexacta.\r\n\r\n**\u00bfC\u00f3mo puedo ayudarte mejor con Warframe?**\r\n\r\nAunque no puedo "saber" mec\u00e1nicas y datos con la precisi\u00f3n de un jugador experimentado, puedo ofrecerte recursos y estrategias:\r\n\r\n1.  **Dirige a recursos oficiales y comunitarios:**\r\n    *   **Warframe Wiki (oficial):** [https://warframe.wikia.com/wiki/Warframe_Wiki](https://warframe.wikia.com/wiki/Warframe_Wiki) - Es el principal recurso oficial, actualizado por jugadores y moderadores. Contiene informaci\u00f3n detallada sobre Warframes, Armas, Misiones, Modificadores, etc.\r\n    *   **Warframe Forums:** [https://forums.warframe.com/](https://forums.warframe.com/) - \u00datil para discusiones t\u00e9cnicas, bugs reportados por jugadores, y discusiones comunitarias.\r\n    *   **Discord de Warframe:** [https://discord.gg/3pJ9p6Q](https://discord.gg/3pJ9p6Q) - Comunidad activa con jugadores que responden preguntas.\r\n    *   **YouTube/Twitch:** Canales dedicados (como `WarframeGuides`, `WarframeDPS`, `WarframeExplained`) ofrecen gu\u00edas visuales detalladas para mec\u00e1nicas espec\u00edficas.\r\n\r\n2.  **Preguntas espec\u00edficas:** Cu\u00e9ntame *exactamente* qu\u00e9 mec\u00e1nica, dato o situaci\u00f3n te est\u00e1 causando dificultad. Por ejemplo:\r\n    *   "\u00bfC\u00f3mo funciona exactamente la habilidad de *Warframe X*?"\r\n    *   "\u00bfQu\u00e9 significa que un *Modificador* es \'de tipo *Y*\' y c\u00f3mo afecta a los Warframes?"\r\n    *   "\u00bfPor qu\u00e9 mi *Arma Z* se destruye tan r\u00e1pido en el Void?"\r\n    *   "\u00bfQu\u00e9 Warframe es el mejor para *Misi\u00f3n del Void A*?"\r\n    *   "\u00bfQu\u00e9 significa el c\u00f3digo de error *XYZ*?"\r\n    *   "\u00bfC\u00f3mo calculo el da\u00f1o de un *Modificador* en combate?"\r\n    *   "\u00bfPor qu\u00e9 mi *Void Run* no se est\u00e1 completando? (Detalla el problema)"\r\n\r\n3.  **An\u00e1lisis basado en lo que sabes:** Si me proporcionas detalles espec\u00edficos (ej. el nombre del Warframe, el Modificador, el tipo de arma, el Void, el modo de combate, etc.), puedo:\r\n    *   **Explicar el concepto general:** Dando una descripci\u00f3n te\u00f3rica de *c\u00f3mo deber\u00eda* funcionar seg\u00fan lo que entiendo de la mec\u00e1nica.\r\n    *   **Sugerir posibles causas:** Bas\u00e1ndome en mi conocimiento de mec\u00e1nicas similares o comunidades, proponer razones *probables* por las que algo podr\u00eda estar sucediendo (ej: "Podr\u00eda ser que el *Modificador* *X* est\u00e9 activo y est\u00e9 restringiendo la habilidad", "Es posible que el *Void* est\u00e9 muy alto y est\u00e9 afectando la eficiencia de los recursos").\r\n    *   **Dirigirte a recursos:** Recomiendo espec\u00edficamente art\u00edculos de la Wiki o gu\u00edas comunitarias que aborden el tema.\r\n    *   **Aconsejar m\u00e9todos de diagn\u00f3stico:** Ej: "Prueba desactivar todos los modificadores de habilidad y ver si el problema persiste".\r\n\r\n**Ejemplo de c\u00f3mo puedo ayudarte:**\r\n\r\n*   **Tu pregunta:** "\u00bfPor qu\u00e9 mi Warframe *Tesla* se destruye tan r\u00e1pido en el Void?"\r\n*   **Mi respuesta:**\r\n    *   **Explicaci\u00f3n general:** "El Warframe Tesla es un Warframe de tipo *Void* (mejor para combates en el Void). Sin embargo, su habilidad principal (*Tesla*) es un *Modificador de da\u00f1o* que aumenta el da\u00f1o de todos los ataques. Esto puede ser peligroso si est\u00e1s usando Armas que ya generan mucho da\u00f1o, o si est\u00e1s en un Void muy alto donde los da\u00f1os se multiplican."\r\n    *   **Sugerir causas:** "Podr\u00edas estar usando un *Modificador de Da\u00f1o* (como *Overload* o *Void Overload*) que est\u00e9 combinado con la habilidad Tesla, lo que podr\u00eda multiplicar el da\u00f1o excesivamente. Tambi\u00e9n es posible que est\u00e9s usando un *Modificador de Estilo* (como *Soul* o *Void Soul*) que est\u00e9 aumentando tu da\u00f1o de base, lo que tambi\u00e9n se ver\u00eda amplificado por Tesla."\r\n    *   **Dirigir a recursos:** "Revisa la p\u00e1gina de Tesla en la [Wiki](https://warframe.wikia.com/wiki/Tesla) para ver c\u00f3mo interact\u00faan sus habilidades con los Modificadores. En la [Wiki](https://warframe.wikia.com/wiki/Modifiers), busca c\u00f3mo los Modificadores de Da\u00f1o y de Estilo afectan a los Warframes."\r\n    *   **Sugerencia de diagn\u00f3stico:** "Prueba desactivar cualquier *Modificador de Da\u00f1o* o *Modificador de Estilo* que est\u00e9s usando. Si el problema persiste, prueba un Warframe sin habilidades de da\u00f1o o con habilidades neutrales para ver si el problema desaparece."\r\n\r\n**Conclusi\u00f3n:** No puedo "saber" Warframe como un jugador, pero puedo ser un puente hacia la informaci\u00f3n disponible. Tu colaboraci\u00f3n es clave: cuanto m\u00e1s espec\u00edfico sea tu pregunta, m\u00e1s \u00fatil puedo ser, incluso si solo puedo apuntar a recursos o proponer hip\u00f3tesis basadas en mi conocimiento limitado. La comunidad y los recursos oficiales siguen siendo los m\u00e1s confiables.',
-        4096,
-    )
-    await show_generated_awnser(
-        interaction,
-        "a title",
-        awnser_list,
-        think_list,
-        "the source list",
-        "the question",
-    )
+    # Simple sentence split by punctuation
+    sentences = re.split(r"[.!?]+", text)
+    # Filter out empty sentences and strip whitespace
+    sentences = [s.strip() for s in sentences if s.strip()]
+    if not sentences:
+        return False
+    counter = Counter(sentences)
+    # If any sentence appears more than threshold times
+    return any(count > threshold for count in counter.values())
 
 
-def find_highest(numbers: int) -> int:
-    """
-    Finds the highest number in a given list of integers.
+async def generate_with_retry(
+    prompt_messages: List[dict],
+    model: str,
+    base_params: dict,
+    max_retries: int = 3,
+    require_dialogue: bool = False,
+) -> str:
+    """Generate with retry; checks for analysis, dialogue, and repetition."""
+    working_messages = [msg.copy() for msg in prompt_messages]
 
-    Parameters:
-    numbers (List[int]): A list of integers.
+    for attempt in range(max_retries):
+        params = base_params.copy()
+        params["temperature"] = base_params.get("temperature", 0.7) + (attempt * 0.1)
+        logger.info(f"Generation attempt {attempt + 1} with params: {params}")
 
-    Returns:
-    int: The highest number in the list.
-    """
-    if not numbers:
-        return 1
-    return max(numbers)
+        response = await chat_completion(working_messages, model=model, **params)
+        raw = response["choices"][0]["message"]["content"].strip()
 
-
-def part_string(current_part: int, amount_of_parts: int) -> str:
-    """
-    Generate a string indicating the current part number and total number of parts.
-
-    Args:
-        current_part (int): The current part number (1-based index).
-        amount_of_parts (int): The total number of parts.
-
-    Returns:
-        str: A string indicating the current part number and total number of parts, or an empty string if there is only one part.
-    """
-    if amount_of_parts == 1:
-        return ""
-    return f" (Part {current_part} of {amount_of_parts})"
-
-
-async def show_generated_awnser(
-    interaction: discord.Interaction,
-    title: str,
-    awnser_list: list[str],
-    think_list: list[str],
-    formatted_sources: str,
-    prompt: str,
-):
-    """
-    Generates and shows a paginated response to an interaction with a list of answers and their corresponding thoughts.
-
-    Args:
-        interaction (discord.Interaction): The interaction to respond to.
-        title (str): The title of the response embed.
-        awnser_list (list[str]): The list of generated answers.
-        think_list (list[str]): The list of thoughts or explanations for each answer.
-        formatted_sources (str): The formatted sources or references for the answers.
-        prompt (str): The original prompt or question that generated the answers.
-
-    Returns:
-        None
-    """
-
-    async def get_page(page: int):
-        """
-        Generates a page of the response embed for the given page number.
-
-        Args:
-            page (int): The page number to generate.
-
-        Returns:
-            tuple: A tuple containing the generated embed (discord.Embed) and the total number of pages (int).
-        """
-        emb = discord.Embed(title=title, description="")
-        amount_of_pages: int = find_highest([len(awnser_list), len(think_list)])
-        offset: int = page - 1
-        if offset <= len(awnser_list):
-            for awnser in awnser_list[offset : offset + 1]:
-                emb.description += f"{awnser}\n"
-        if len(think_list) > 0 and offset <= len(think_list):
-            for thought in think_list[offset : offset + 1]:
-                current_part_string: str = part_string(offset + 1, amount_of_pages)
-                emb.add_field(
-                    name=f"Thought process {current_part_string}",
-                    value=f"{thought}\n",
-                    inline=False,
+        # Check for analysis
+        if is_analysis_response(raw):
+            logger.warning(f"Attempt {attempt + 1} produced analysis, retrying...")
+            if attempt < max_retries - 1:
+                new_system = (
+                    working_messages[0]["content"]
+                    + "\n\nIMPORTANT: You must not output any analysis or commentary. Only respond in character."
                 )
-        n = Pagination.compute_total_pages(amount_of_pages, 1)
+                working_messages[0] = {"role": "system", "content": new_system}
+            continue
 
-        emb.add_field(name="Question", value=prompt, inline=False)
+        # Check for dialogue if required
+        if require_dialogue:
+            dialogue, _ = extract_dialogue_and_action(raw)
+            if not dialogue:
+                logger.warning(
+                    f"Attempt {attempt + 1} produced no dialogue, retrying..."
+                )
+                if attempt < max_retries - 1:
+                    new_system = (
+                        working_messages[0]["content"]
+                        + "\n\nIMPORTANT: Your response must include your character's spoken dialogue enclosed in double quotes."
+                    )
+                    working_messages[0] = {"role": "system", "content": new_system}
+                continue
 
-        emb.add_field(name="Sources", value=f"{formatted_sources}", inline=False)
+                # Check for HTML tags (gibberish indicator)
+        if "<" in raw or ">" in raw:
+            logger.warning(f"Attempt {attempt + 1} produced HTML tags, retrying...")
+            if attempt < max_retries - 1:
+                new_system = (
+                    working_messages[0]["content"]
+                    + "\n\nIMPORTANT: Your response must be plain text. Do not use any HTML tags."
+                )
+                working_messages[0] = {"role": "system", "content": new_system}
+            continue
 
-        if n > 1:
-            emb.set_footer(text=f"Page {page} from {n}")
+        # Check for repetition
+        if has_repetition(raw, threshold=2):
+            logger.warning(
+                f"Attempt {attempt + 1} produced repetitive text, retrying..."
+            )
+            if attempt < max_retries - 1:
+                new_system = (
+                    working_messages[0]["content"]
+                    + "\n\nIMPORTANT: Avoid repeating phrases or sentences. Keep your response fresh and non‑repetitive."
+                )
+                working_messages[0] = {"role": "system", "content": new_system}
+            continue
 
-        return emb, n
+        logger.info(f"Attempt {attempt + 1} produced a valid response.")
+        return raw
 
-    await Pagination(interaction, get_page, generate_chat_response, logger).navegate()
-
-
-def split_string_into_chunks(input_string: str, max_chunk_size: int) -> list[str]:
-    """
-    Splits a string into chunks of specified size.
-
-    Args:
-        input_string (str): The string to be split.
-        max_chunk_size (int): The maximum size of each chunk.
-
-    Returns:
-        list[str]: A list of chunks of the input string.
-    """
-    chunks = []
-    for i in range(0, len(input_string), max_chunk_size):
-        chunks.append(input_string[i : i + max_chunk_size])
-    return chunks
-
-
-def extract_thought_and_awnser(input_string):
-    """
-    Extracts all occurrences of text within <think>...</think> tags and the remaining text from the input string.
-
-    Args:
-        input_string (str): The input string containing text with <think>...</think> tags.
-
-    Returns:
-        list of tuples: A list where each tuple contains two elements:
-            - The extracted text within <think>...</think> tags.
-            - The remaining text from the input string with the <think>...</think> tags removed.
-    """
-    pattern = r"<think>(.*?)</think>"
-    thoughts = re.findall(pattern, input_string, re.DOTALL)
-
-    if len(thoughts) == 0:
-        thoughts = [""]
-
-    awnser = re.sub(pattern, "", input_string).strip()
-    result = [awnser, thoughts[0]]
-
-    return result
+    logger.error("All retries failed. Using fallback.")
+    return f"*{model if model else 'The character'} seems lost in thought.*"
 
 
-async def chat_request(prompt: str) -> list[str]:
-    """
-    Sends a chat request to the OpenWebUI API with the given prompt.
+async def chat_completion(messages: List[dict], **kwargs) -> dict:
+    if not openai_client:
+        raise Exception("OpenAI client not initialised")
+    logger.debug(
+        f"Calling chat_completion with {len(messages)} messages, kwargs={kwargs}"
+    )
+    try:
+        response = await openai_client.chat_completion(messages, **kwargs)
+        logger.debug("chat_completion succeeded")
+        return response
+    except Exception as e:
+        logger.error(f"chat_completion failed: {e}")
+        raise
 
-    Args:
-        prompt (str): The user's prompt for the chat request.
 
-    Returns:
-        response (Response): The response from the OpenWebUI API.
-    """
-    response: aiohttp.ClientResponse = None
+# ----------------------------------------------------------------------
+# All AI helpers now use PROMPTS dictionary with .format()
+# ----------------------------------------------------------------------
 
-    headers = {
-        "Authorization": f"Bearer {OPENWEBUI_API_KEY}",
-        "Content-Type": "application/json",
-    }
 
-    body = {
-        "chat_id": "4a299940-11b4-49e7-9844-5c39e2a2955c",
-        "stream": False,
-        "model": MODEL_NAME,
-        "messages": [{"role": "user", "content": prompt}],
-        "features": {
-            "image_generation": False,
-            "code_interpreter": False,
-            "voice": False,
-            "web_search": True,
+async def infer_character_name(char_data: dict, retries: int = 3) -> str:
+    prompt = (
+        "Given the following character data, what is the character's name? "
+        "Return only the name itself, with no additional text, punctuation, or formatting. "
+        "Do not translate the name – keep it exactly as given in the data. "
+        "The name should be a short (1-3 word) identifier.\n\n"
+        f"{json.dumps(char_data, indent=2)}"
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": "You extract character names from JSON data. Output only the name, exactly as it appears.",
         },
-        "background_tasks": {"title_generation": True},
-    }
-
-    url: str = OPENWEBUI_API_BASE + "/api/chat/completions"
-    timeout = aiohttp.ClientTimeout(total=600)
-
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, json=body, headers=headers) as response:
-            logger.info(f"Status: {response.status}")
-            if not response.status == 200:
-                logger.info(f"Failed to get response, Error message: {response}")
-                return None
-            response_data = await response.json()
-            logger.info(f"Resonse body: {response}")
-            return response_data
-
-
-async def generate_chat_response(interaction: discord.Interaction, prompt):
-    """
-    Generates a chat response based on the given prompt.
-
-    Args:
-        interaction (discord.Interaction): The interaction object.
-        prompt (str): The prompt for the chat response.
-
-    Returns:
-        discord.Embed: The embed object containing the chat response.
-    """
-
-    await interaction.response.defer()
-
-    print(f"original response: {interaction.original_response}")
-
-    response: json = await chat_request(prompt)
-    embed = discord.Embed(title="test", description="")
-
-    thought_list: list[str] = []
-    awnser_list: list[str] = []
-    formatted_sources: str = ""
-
-    # embed.title("Request failed with status code ")
-
-    if not response:
-        embed.title = "Failed to get response"
-        embed.color = 0xFF0000
-        await interaction.response.edit_original_response(embed=embed)
-
-    # Print response in console (just in case)
-    logger.info(json.dumps(response, indent=4))
-    # Default values
-    title = "Answer"
-    embed.color = 0xFF0000
-
-    # Check if "sources" exists and is valid
-    if "sources" in response and response["sources"]:
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(retries):
         try:
-            title = response["sources"][0]["source"]["name"][:256]
-            embed.color = 0x00AEEF
-        except (KeyError, IndexError, TypeError):
-            pass  # Keep defaults if nested fields are missing
+            response = await chat_completion(messages, temperature=0.1, max_tokens=20)
+            raw = response["choices"][0]["message"]["content"].strip()
+            # Remove any asterisks, colons, etc.
+            name = re.sub(r"[^\w\s-]", "", raw).strip()
+            if name and name.lower() != "character":
+                logger.info(f"Inferred character name: {name}")
+                return name
+            else:
+                logger.warning(f"Inference attempt {attempt + 1} returned '{raw}'")
+        except Exception as e:
+            logger.error(f"Inference attempt {attempt + 1} failed: {e}")
+    return "Character"
 
-    # Always set the embed fields safely
-    try:
-        result: list[str] = extract_thought_and_awnser(
-            response["choices"][0]["message"]["content"]
-        )
 
-        if not is_empty_or_null(result[1]):
-            thought_list = split_string_into_chunks(result[1], 1024)
-
-        if not is_empty_or_null(result[0]):
-            awnser_list = split_string_into_chunks(result[0], 4096)
-
-    except (KeyError, IndexError, TypeError):
-        embed.title = "Error in parsing the response"
-        embed.description = "Check the logs"
-        embed.color = 0xFF0000
-        await interaction.response.send_message(embed=embed)
-
-    try:
-        # Parse the response and get the metadata (the sources of the generated awnser)
-        metadata = response["sources"][0]["metadata"]
-        formatted_sources = "\n".join(
-            [
-                f"[{item['title']}]({item['source']})"
-                for item in metadata
-                if "title" in item and "source" in item
-            ]
-        )
-
-    except (KeyError, IndexError, TypeError):
-        # No need to get the error message of metadata since it is not always filled.
-        pass
-
-    await show_generated_awnser(
-        interaction, title, awnser_list, thought_list, formatted_sources, prompt
+async def infer_location_from_character(char_data: dict, retries: int = 3) -> str:
+    prompt = PROMPTS["LOCATION_FROM_CHARACTER"].format(
+        char_data=json.dumps(char_data, indent=2)
     )
+    messages = [
+        {
+            "role": "system",
+            "content": "You extract location information from character JSON data. Always answer in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(retries):
+        try:
+            response = await chat_completion(messages, temperature=0.1, max_tokens=50)
+            location = response["choices"][0]["message"]["content"].strip().strip('"')
+            if location and location.lower() != "unknown":
+                logger.info(f"Inferred location: {location}")
+                return location
+            else:
+                logger.warning(
+                    f"Location inference attempt {attempt + 1} returned '{location}'"
+                )
+        except Exception as e:
+            logger.error(f"Location inference attempt {attempt + 1} failed: {e}")
+    return "Unknown"
 
 
-async def download_image(download_endpoint):
-    """
-    Downloads an image from the specified endpoint and returns its base64 encoded string.
-
-    Args:
-        download_endpoint (str): The endpoint URL to download the image from.
-
-    Returns:
-        str: The base64 encoded string of the downloaded image, or None if the request failed.
-    """
-
-    headers = {
-        "Authorization": f"Bearer {OPENWEBUI_API_KEY}",
-        "Content-Type": "image/png",
+async def generate_scene_summary(char_data: dict, starter_message: str) -> str:
+    condensed = {
+        "name": char_data.get("name", "Unknown"),
+        "personality": char_data.get("personality", ""),
+        "scenario": char_data.get("scenario", ""),
+        "location": char_data.get(
+            "location", char_data.get("scenario", "unknown location")
+        ),
     }
-
-    response = requests.get(
-        OPENWEBUI_API_BASE + download_endpoint, headers=headers, timeout=60
+    prompt = PROMPTS["SCENE_SUMMARY"].format(
+        name=condensed["name"],
+        personality=condensed["personality"],
+        scenario=condensed["scenario"],
+        location=condensed["location"],
+        starter_message=starter_message,
     )
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a storyteller. Set the scene concisely and vividly. Always write in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.6, max_tokens=150)
+        summary = response["choices"][0]["message"]["content"].strip()
+        if len(summary) > 400:
+            summary = summary[:397] + "..."
+        return summary
+    except Exception as e:
+        logger.error(f"Scene summary failed: {e}")
+        return f"The scene is set in {condensed['location']}. {condensed['scenario']}"
 
-    if response.status_code != 200:
-        logger.error(f"Failed to get response, Error message: {response}")
+
+async def generate_narrator_summary(user_message: str, user_name: str) -> str:
+    if not ENABLE_NARRATOR:
+        return None
+    prompt = PROMPTS["NARRATOR_SUMMARY"].format(
+        user_message=user_message, user_name=user_name
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a neutral narrator that describes only the immediate actions of the user's character. You never generate dialogue. Always write in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(3):  # Try up to 3 times
+        try:
+            response = await chat_completion(messages, temperature=0.5, max_tokens=100)
+            summary = response["choices"][0]["message"]["content"].strip()
+            # Check for dialogue using action detector
+            if action_detector is not None:
+                segments = action_detector.extract_segments(summary)
+                has_dialogue = any(seg["type"] == "say" for seg in segments)
+                if has_dialogue:
+                    logger.warning(
+                        f"Narrator summary attempt {attempt + 1} contained dialogue, retrying..."
+                    )
+                    # Stricter prompt for next attempt
+                    messages[0]["content"] = (
+                        "You are a neutral narrator. You describe only actions, never any dialogue. Absolutely no quoted speech. Always write in the same language as the user's last message."
+                    )
+                    continue
+            if len(summary) > 500:
+                summary = summary[:497] + "..."
+            return summary
+        except Exception as e:
+            logger.error(f"Narrator summary failed: {e}")
+            if attempt == 2:
+                return f"*{user_message}*"  # fallback
+    return f"*{user_message}*"  # fallback
+
+
+async def extract_location_from_text(
+    text: str, recent_messages: List[str] = None
+) -> Optional[str]:
+    context = ""
+    if recent_messages:
+        context = "\n".join(recent_messages[-3:])
+    prompt = PROMPTS["LOCATION_EXTRACTION"].format(
+        conversation_context=context, text=text
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": "You extract location names from text. Return only the location name or 'None'. Always answer in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.1, max_tokens=20)
+        result = response["choices"][0]["message"]["content"].strip()
+        result = result.strip('"').strip("'").strip()
+        if result.lower() != "none" and result and len(result.split()) <= 5:
+            return result
+        return None
+    except Exception as e:
+        logger.error(f"Location extraction failed: {e}")
         return None
 
-    image_data = BytesIO(response.content)
-    base64_image = base64.b64encode(image_data.read()).decode("utf-8")
-    return base64_image
 
-
-async def image_request(prompt):
-    """Function that sends the request to generate a image response"""
-
-    headers = {
-        "Authorization": f"Bearer {OPENWEBUI_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    body = json.dumps(
+async def generate_situation_summary(user_message: str, ai_response: str) -> str:
+    prompt = PROMPTS["SITUATION_SUMMARY"].format(
+        user_message=user_message, ai_response=ai_response
+    )
+    messages = [
         {
-            "model": "dreamshaper_8",
-            "prompt": prompt,
-        }
+            "role": "system",
+            "content": "You are a story narrator. Summarize the current scene briefly in 1‑3 lines, using only the immediate context. Focus on what just happened, not background. Always write in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    for attempt in range(2):
+        try:
+            response = await chat_completion(messages, temperature=0.4, max_tokens=80)
+            summary = response["choices"][0]["message"]["content"].strip()
+            # Check if summary is too long (more than 300 chars) or contains background info (we can't easily check, but we can trust the model)
+            if len(summary) > 300:
+                # Truncate and maybe warn
+                summary = summary[:297] + "..."
+            # Optionally check if it mentions the character's name? Not necessary.
+            return summary
+        except Exception as e:
+            logger.error(f"Situation summary failed: {e}")
+            if attempt == 1:
+                return f"User: {user_message[:50]}... → AI: {ai_response[:50]}..."
+    return f"User: {user_message[:50]}... → AI: {ai_response[:50]}..."
+
+
+async def self_review_response(
+    raw_text: str,
+    char_name: str,
+    user_name: str,
+    context: str,
+    last_assistant: str = None,
+) -> str:
+    """
+    Review the AI's response using a fast classifier (if available) and optionally
+    a detailed LLM rewrite. Returns the (possibly revised) response.
+    """
+    if not ENABLE_SELF_REVIEW:
+        return raw_text
+
+    # --- Fast classifier pre‑check ---
+    if classifier is not None:
+        try:
+            score = await classifier.score(context, raw_text)
+            if score >= CLASSIFIER_THRESHOLD:
+                logger.debug(
+                    f"Classifier score {score:.2f} >= threshold, skipping LLM review"
+                )
+                return raw_text
+            else:
+                logger.debug(
+                    f"Classifier score {score:.2f} < threshold, proceeding to LLM review"
+                )
+        except Exception as e:
+            logger.error(f"Classifier pre‑check failed: {e}")
+            # Continue with LLM review as fallback
+
+    # --- Detailed LLM‑based self‑review ---
+    prompt = (
+        f"You are playing the character '{char_name}'. Here is the conversation context:\n{context}\n\n"
+        f"You have generated the following new response:\n{raw_text}\n\n"
+        "Please evaluate this response based on the following criteria. For each criterion, provide a score (1-5) and a brief explanation. Then, based on your evaluation, decide whether to keep the response as is or rewrite it. If you rewrite, output only the revised version. If you keep it, output exactly the original response.\n\n"
+        "Criteria:\n"
+        "1. Logical follow-up: Does it logically follow from the last user message? (1 = completely off-topic, 5 = perfect continuation)\n"
+        "2. Coherence with previous assistant message: Is it consistent with the last AI response and the character's personality? (1 = contradicts, 5 = seamless)\n"
+        "3. Formatting: Does it follow the required formatting (dialogue bold and quoted, actions italic, no HTML)? (1 = completely broken, 5 = perfect)\n\n"
+        "IMPORTANT: Your evaluation and any rewritten response must be in the same language as the user's last message.\n\n"
+        "Provide your evaluation in the following format:\n"
+        "Scores: [1,2,3] with explanations\n"
+        "Decision: KEEP or REWRITE\n"
+        "If REWRITE, then output the revised response after a blank line.\n"
+        "If KEEP, output the original response exactly."
     )
 
-    response = requests.post(
-        OPENWEBUI_API_BASE + "/api/v1/images/generations",
-        data=body,
-        headers=headers,
-        timeout=600,
-    )
+    messages = [
+        {
+            "role": "system",
+            "content": f"You are {char_name}, a roleplay character. You are also a critic. Always write in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
 
-    return response
-
-
-async def generate_image_response(prompt):
-    """Function that starts the process of generating a image response"""
-
-    response = await image_request(prompt)
-
-    embed = discord.Embed()
-
-    if response.status_code != 200:
-        logger.error(f"Request failed with status code {response.status_code}")
-        logger.error(f"Error message:{response.text}")
-        embed.title = f"Request failed with status code {response.status_code}"
-        embed.description = "Error message:", response.text
-        return embed
-
-    response_dict = response.json()
-
-    logger.info(json.dumps(response_dict, indent=4))
-
-    # Parse image URL correctly
     try:
-        download_endpoint = response_dict[0]["url"]
-    except (KeyError, IndexError, TypeError):
-        embed.title = "Error in parsing the response"
-        embed.description = "Check the logs"
-        embed.color = 0xFF0000
-        return embed, None
+        response = await chat_completion(messages, temperature=0.3, max_tokens=500)
+        content = response["choices"][0]["message"]["content"].strip()
 
-    base64_image = await download_image(download_endpoint)
+        # --- Parse the response robustly ---
+        lines = content.split("\n")
+        decision = None
+        revised = None
+        decision_line_index = -1
 
-    if base64_image is None:
-        embed.title = "Error in downloading the image"
-        embed.description = "Check the logs"
-        embed.color = 0xFF0000
-        return embed, None
+        # Find the decision line
+        for i, line in enumerate(lines):
+            if line.startswith("Decision:"):
+                decision = line.split(":", 1)[1].strip().upper()
+                decision_line_index = i
+                break
 
-    embed.title = "Generated image"
-    embed.description = prompt
+        if decision == "REWRITE":
+            # Look for a blank line after the decision
+            blank_found = False
+            for j in range(decision_line_index + 1, len(lines)):
+                if lines[j] == "":
+                    blank_found = True
+                    # Take everything after the blank line
+                    revised = "\n".join(lines[j + 1 :]).strip()
+                    break
+            if not blank_found:
+                # No blank line – take everything after the decision line
+                revised = "\n".join(lines[decision_line_index + 1 :]).strip()
+        elif decision == "KEEP":
+            return raw_text
+        else:
+            # If parsing failed, keep original
+            logger.warning("Self-review parsing failed; keeping original.")
+            return raw_text
 
-    img_bytes = BytesIO(base64.b64decode(base64_image))
-    img_file = discord.File(img_bytes, filename="image.png")
-    embed.set_image(url="attachment://image.png")
+        if revised:
+            # Apply additional quality checks
+            if last_assistant and revised == last_assistant:
+                logger.warning(
+                    "Self‑review rewrite repeated previous assistant message; using original."
+                )
+                return raw_text
+            if "<" in revised or ">" in revised:
+                logger.warning("Self‑review rewrite contains HTML; using original.")
+                return raw_text
+            if has_repetition(revised, threshold=2):
+                logger.warning("Self‑review rewrite is repetitive; using original.")
+                return raw_text
+            logger.info(
+                f"Response rewritten (original length {len(raw_text)}, new {len(revised)})"
+            )
+            return revised
+        else:
+            return raw_text
+    except Exception as e:
+        logger.error(f"Self-review failed: {e}")
+        return raw_text
 
-    return embed, img_file
+
+async def format_response_as_embed(original_text: str, thread_type: str) -> dict:
+    prompt = PROMPTS["RESPONSE_FORMATTER"].format(original_text=original_text)
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a response formatter. Always output JSON.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.3, max_tokens=1000)
+        content = response["choices"][0]["message"]["content"]
+        json_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", content)
+        if json_match:
+            content = json_match.group(1)
+        data = json.loads(content)
+        if "title" not in data:
+            data["title"] = "Response"
+        if "description" not in data:
+            data["description"] = original_text[:2000]
+        if "color" not in data:
+            data["color"] = 0x00AEEF
+        else:
+            if isinstance(data["color"], str):
+                color_str = data["color"].lstrip("#").replace("0x", "")
+                try:
+                    data["color"] = int(color_str, 16)
+                except ValueError:
+                    data["color"] = 0x00AEEF
+            elif not isinstance(data["color"], int):
+                data["color"] = 0x00AEEF
+        if "fields" not in data or not isinstance(data["fields"], list):
+            data["fields"] = []
+        return data
+    except Exception as e:
+        logger.error(f"Embed formatting failed: {e}")
+        return {
+            "title": "Response",
+            "description": original_text[:2000],
+            "color": 0x00AEEF,
+            "fields": [],
+        }
 
 
-# IMAGE COMMAND
-# @bot.tree.command(name="image", description="Generate an image from a prompt")
-# @app_commands.describe(prompt="What image do you want?")
-# async def image_cmd(interaction: discord.Interaction, prompt: str):
-#     """The command that is used to generate a image response based on a question"""
-#     await interaction.response.defer()
+async def parse_roleplay_response(
+    raw_text: str, main_character: str, context: str = ""
+) -> List[dict]:
+    prompt = PROMPTS["ROLEPLAY_PARSER"].format(
+        main_character=main_character, context=context, raw_text=raw_text
+    )
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a roleplay response parser. Output JSON.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.3, max_tokens=500)
+        content = response["choices"][0]["message"]["content"]
+        json_match = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", content)
+        if json_match:
+            content = json_match.group(1)
+        segments = json.loads(content)
+        if isinstance(segments, list) and all(
+            "type" in s and "speaker" in s and "content" in s for s in segments
+        ):
+            logger.debug(
+                f"Parsed {len(segments)} segments: {json.dumps(segments, indent=2)}"
+            )
+            return segments
+    except Exception as e:
+        logger.error(f"AI parser failed: {e}")
 
-#     reply, img_file = await generate_image_response(prompt)
+    # Heuristic fallback
+    segments = []
+    parts = re.split(r'("[^"]*")', raw_text)
+    for part in parts:
+        if part.startswith('"') and part.endswith('"'):
+            segments.append(
+                {
+                    "type": "say",
+                    "speaker": main_character,
+                    "content": part[1:-1].strip(),
+                }
+            )
+        else:
+            part = part.strip()
+            if part:
+                segments.append(
+                    {"type": "action", "speaker": "Narrator", "content": part}
+                )
+    if not segments:
+        segments = [{"type": "action", "speaker": "Narrator", "content": raw_text}]
+    logger.debug(f"Fallback parsed {len(segments)} segments")
+    return segments
 
-#     await interaction.followup.send(embed=reply, file=img_file)
+
+def fix_markdown(text: str) -> str:
+    """Balance bold and italic markers."""
+    # Count **
+    bold_count = text.count("**")
+    if bold_count % 2 != 0:
+        text += "**"
+    # Count * after removing **
+    temp = text.replace("**", "")
+    italic_count = temp.count("*")
+    if italic_count % 2 != 0:
+        text += "*"
+    return text
 
 
-@bot.tree.command(name="question", description="Ask a question and get a text reply")
-@app_commands.describe(prompt="What is your question?")
-async def question_cmd(interaction: discord.Interaction, prompt: str):
+async def send_formatted_roleplay_message(
+    thread: discord.Thread,
+    raw_text: str,
+    char_name: str,
+    avatar_url: str,
+    total_tokens: int = 0,
+    files: list = None,
+    context: str = "",
+):
+    if files is None:
+        files = []
+
+    safe_name = clean_character_name(char_name, 80)
+
+    # --- Clean HTML tags and decode entities ---
+    # First unescape HTML entities (e.g., &lt; becomes <)
+    cleaned = html.unescape(raw_text)
+    # Then remove all HTML tags
+    cleaned = re.sub(r"<[^>]+>", "", cleaned)
+    # Optionally, strip extra whitespace
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    # Use action detector if available; fallback to quote extraction
+    if action_detector is not None:
+        segments = action_detector.extract_segments(cleaned)
+    else:
+        dialogue, action = extract_dialogue_and_action_fallback(cleaned)
+        segments = []
+        if dialogue:
+            segments.append({"type": "say", "content": dialogue})
+        if action:
+            segments.append({"type": "action", "content": action})
+
+    description_parts = []
+    for seg in segments:
+        content = seg["content"]
+        if seg["type"] == "say":
+            # Dialogue: bold and quoted
+            description_parts.append(f'**"{content}"**')
+        else:
+            # Action: italic
+            description_parts.append(f"*{content}*")
+    description = " ".join(description_parts)
+    description = fix_markdown(description)
+
+    if len(description) > 4096:
+        description = description[:4093] + "..."
+
+    # Emotion color
+    color = 0x00AEEF
+    if emotion_detector and raw_text:
+        emotions = emotion_detector.analyze(raw_text)
+        if emotions:
+            dominant_label = emotions[0][0]
+            color = get_color_for_emotion(dominant_label)
+
+    embed = discord.Embed(
+        description=description, color=color, title=f"{safe_name} says:"
+    )
+
+    if emotion_detector and raw_text:
+        emotion_footer = emotion_detector.get_emotion_footer(raw_text)
+        if emotion_footer:
+            embed.set_footer(text=emotion_footer)
+    elif total_tokens:
+        embed.set_footer(text=f"Total tokens: {total_tokens}")
+
+    if files:
+        embed.set_image(url="attachment://image.png")
+
+    webhook = thread_webhooks.get(thread.id)
+    if webhook:
+        await webhook.send(
+            embed=embed,
+            files=files,
+            username=safe_name,
+            avatar_url=avatar_url,
+            thread=thread,
+        )
+    else:
+        await thread.send(embed=embed, files=files)
+
+
+async def summarize_conversation(thread_id: int):
+    if not memory_manager or not ENABLE_EMBEDDER:
+        return
+    recent = conv_store.get_recent_messages(thread_id, limit=20)
+    if len(recent) < 5:
+        return
+    conversation_text = "\n".join([f"{m['role']}: {m['content']}" for m in recent])
+    system_prompt = "Summarize the key points of this conversation in a concise paragraph, as if narrating a story. Avoid meta‑references. Write in the same language as the conversation."
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": conversation_text},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.3, max_tokens=200)
+        summary = response["choices"][0]["message"]["content"]
+        await memory_manager.add_summary(thread_id, summary)
+        logger.info(f"Stored summary for thread {thread_id}")
+    except Exception as e:
+        logger.error(f"Summarization failed: {e}")
+
+
+# ==================== Clean Character Name ====================
+
+
+def clean_character_name(name: str, max_len: int = 80) -> str:
     """
-    Command to generate a text response based on a user's question.
-
-    Args:
-        interaction (discord.Interaction): The interaction object representing the user's command.
-        prompt (str): The question asked by the user.
-
-    Returns:
-        None
+    Ensure the character name is within Discord's limit (80 chars) and is clean.
+    Removes any JSON artifacts, extra spaces, and truncates if needed.
     """
-    logger.info(f"Started Question command with the following prompt: {prompt}")
-    await generate_chat_response(interaction, prompt)
+    # Remove JSON-like content (e.g., if AI mistakenly included JSON)
+    if any(c in name for c in "{[,"):
+        import re
+
+        match = re.search(r"[a-zA-Z0-9\s\-]+", name)
+        if match:
+            name = match.group(0).strip()
+    # Strip surrounding quotes, colons, and spaces
+    name = name.strip('"').strip("'").strip(":").strip()
+    # If still empty, fallback
+    if not name:
+        name = "Character"
+    # Truncate to max_len
+    if len(name) > max_len:
+        name = name[: max_len - 3] + "..."
+    return name
 
 
-@bot.tree.command(
-    name="get_model_name", description="Returns the name of the currently loaded LLM"
-)
-async def model_cmd(interaction: discord.Interaction):
-    """
-    Returns the name of the currently loaded LLM.
-
-    Args:
-        interaction (discord.Interaction): The interaction object.
-
-    Returns:
-        None
-    """
-    await interaction.response.send_message(content=MODEL_NAME)
-
-
-async def get_chat_history(channel, limit=100):
-    """
-    Fetches the chat history from a specified channel.
-
-    Args:
-        channel (discord.channel.Channel): The channel to fetch messages from.
-        limit (int, optional): The number of messages to fetch. Defaults to 100.
-
-    Returns:
-        str: A string containing the chat history, with each message on a new line.
-    """
-
-    messages = []
-    async for message in channel.history(limit=limit):
-        content = f"{message.author.name}: {message.content}"
-
-        # Handle attachments (images)
-        for attachment in message.attachments:
-            if any(
-                attachment.filename.lower().endswith(ext)
-                for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-            ):
-                content += f" [Image: {attachment.url}]"
-
-        messages.append(content)
-    return "\n".join(reversed(messages))
+# ==================== Embedder Configuration ====================
+def get_embedder_config() -> dict:
+    if not ENABLE_EMBEDDER:
+        return None
+    config = {
+        "provider": os.getenv("EMBEDDER_PROVIDER", "sentence-transformers"),
+        "model": os.getenv("EMBEDDER_MODEL", "all-MiniLM-L6-v2"),
+    }
+    provider = config["provider"].lower()
+    if provider == "ollama":
+        config["url"] = os.getenv(
+            "EMBEDDER_URL", "http://localhost:11434/api/embeddings"
+        )
+    elif provider == "openai-compatible":
+        config["api_base"] = os.getenv("EMBEDDER_API_BASE", "http://localhost:8080/v1")
+        config["api_key"] = os.getenv("EMBEDDER_API_KEY", "")
+        config["model"] = os.getenv("EMBEDDER_MODEL", "text-embedding-ada-002")
+    return config
 
 
-@bot.event
-async def on_message(message: discord.Message):
-    """
-    Handles incoming messages in the Discord server.
+# ==================== System Prompt Initialization ====================
+async def create_initial_system_prompt(
+    thread: discord.Thread,
+    starter: discord.Message = None,
+    send_first_mes: bool = False,
+):
+    ttype = thread_types.get(thread.id)
+    system_prompt = None
+    first_mes = None
 
-    Args:
-        message (discord.Message): The message object representing the incoming message.
+    if ttype == "roleplay":
+        if starter:
+            char_data = None
+            for att in starter.attachments:
+                if att.filename.lower().endswith(".png"):
+                    image_bytes = await att.read()
+                    char_data = extract_character_card(image_bytes)
+                    if char_data:
+                        break
+            if char_data:
+                system_prompt = build_roleplay_system_prompt(char_data)
+                first_mes = char_data.get("first_mes", "")
+            else:
+                system_prompt = "You are a helpful assistant."
+        else:
+            system_prompt = "You are a helpful assistant."
+    elif ttype == "question":
+        system_prompt = (
+            "You are a research assistant. Use web search and documents if needed."
+        )
+    else:
+        system_prompt = "You are a helpful assistant."
 
-    Returns:
-        None
-    """
+    if system_prompt:
+        conv_store.add_message(thread.id, "system", system_prompt)
+        conversation_history[thread.id] = [{"role": "system", "content": system_prompt}]
 
-    # Ignore messages from the bot itself
-    if message.author == bot.user:
+    if send_first_mes and first_mes:
+        pass  # handled in roleplay handler
+
+
+# ==================== Thread Handlers ====================
+
+
+async def handle_roleplay_thread(thread: discord.Thread, starter: discord.Message):
+    thread_types[thread.id] = "roleplay"
+    roleplay_model_override[thread.id] = ROLEPLAY_MODEL
+
+    char_data = None
+    avatar_url = None
+    for att in starter.attachments:
+        if att.filename.lower().endswith(".png"):
+            logger.info(f"Processing PNG attachment: {att.filename}")
+            image_bytes = await att.read()
+            char_data = extract_character_card(image_bytes)
+            if char_data:
+                avatar_url = att.url
+                break
+
+    if not char_data:
+        await thread.send(
+            "❌ No valid character card found. Please attach a PNG exported from SillyTavern."
+        )
         return
 
-    should_respond = False
+    # --- Clean HTML from character data ---
+    char_data["description"] = strip_html(char_data.get("description", ""))
+    char_data["personality"] = strip_html(char_data.get("personality", ""))
+    char_data["scenario"] = strip_html(char_data.get("scenario", ""))
+    char_data["mes_example"] = strip_html(char_data.get("mes_example", ""))
+    if "name" in char_data:
+        char_data["name"] = strip_html(char_data["name"])
 
-    # Check if bot was mentioned
-    if bot.user in message.mentions:
-        should_respond = True
+    # --- Determine character name ---
+    inferred_name = await infer_character_name(char_data)
+    if inferred_name and inferred_name.lower() != "character":
+        char_name = inferred_name
+        logger.info(f"Using AI‑inferred name: {char_name}")
+    else:
+        char_name = char_data.get("name", "Character").strip()
+        if not char_name or char_name.lower() == "character":
+            char_name = "Character"
+        logger.info(f"Using explicit name from card: {char_name}")
 
-    # Check if message is a DM
-    if isinstance(message.channel, discord.DMChannel):
-        should_respond = True
+    char_name = clean_character_name(char_name, 80)
+    char_data["name"] = char_name
+    logger.debug(f"Final cleaned name: '{char_name}'")
 
-    if should_respond:
-        async with message.channel.typing():
-            # Get chat history
-            history = await get_chat_history(message.channel)
+    # Save to database
+    conv_store.set_character_info(thread.id, char_name, avatar_url)
+    conv_store.set_character_data(thread.id, char_data)
 
-            # Remove bot mention from the message
-            user_message = message.content.replace(f"<@{bot.user.id}>", "").strip()
+    # Store thread data including style
+    thread_character_data[thread.id] = {
+        "data": char_data,
+        "avatar_url": avatar_url,
+        "name": char_name,
+        "style": ROLEPLAY_MODEL_STYLE,
+    }
+    logger.debug(
+        f"thread_character_data[{thread.id}]['name'] = {thread_character_data[thread.id]['name']}"
+    )
 
-            # Collect image URLs from the message
-            image_urls = []
-            for attachment in message.attachments:
-                if any(
-                    attachment.filename.lower().endswith(ext)
-                    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp"]
-                ):
-                    image_urls.append(attachment.url)
+    parent = thread.parent
+    webhooks = await parent.webhooks()
+    if webhooks:
+        webhook = webhooks[0]
+    else:
+        webhook = await parent.create_webhook(name=char_name)
+    thread_webhooks[thread.id] = webhook
 
-            # Get AI response
-            # response = await generate_chat_response(user_message)
+    # --- Build the system prompt using the selected style ---
+    system_content = format_system_prompt(ROLEPLAY_MODEL_STYLE, char_data, PROMPTS)
 
-            # Send response
-            # await message.reply(embed=response)
+    # Special handling for Muse style
+    if ROLEPLAY_MODEL_STYLE == "muse":
+        # Override with the fixed Muse system prompt
+        system_content = PROMPTS.get("MUSE_SYSTEM", "You are a storyteller.")
+        # Build a character description message (as a user message with '>' prefix)
+        desc_parts = []
+        if char_data.get("description"):
+            desc_parts.append(char_data["description"])
+        if char_data.get("personality"):
+            desc_parts.append(f"Personality: {char_data['personality']}")
+        if char_data.get("scenario"):
+            desc_parts.append(f"Scenario: {char_data['scenario']}")
+        char_desc = " ".join(desc_parts) if desc_parts else f"You are {char_name}."
+        char_desc = char_desc.replace("\n", " ").strip()
+        user_msg_content = f"> {char_name} is {char_desc}"
+        import tiktoken
 
-    await bot.process_commands(message)
+        user_tokens = len(tiktoken.get_encoding("cl100k_base").encode(user_msg_content))
+        conv_store.add_message(thread.id, "user", user_msg_content, tokens=user_tokens)
+
+    # Add the system message to the conversation store
+    conv_store.add_message(thread.id, "system", system_content)
+    conversation_history[thread.id] = [{"role": "system", "content": system_content}]
+
+    if ROLEPLAY_MODEL_STYLE == "muse":
+        conversation_history[thread.id].append(
+            {"role": "user", "content": user_msg_content}
+        )
+
+    first_mes = char_data.get("first_mes", "")
+    if first_mes:
+        # Optionally clean first message as well
+        first_mes = strip_html(first_mes)
+        conv_store.add_message(thread.id, "assistant", first_mes)
+        conversation_history[thread.id].append(
+            {"role": "assistant", "content": first_mes}
+        )
+        logger.info(f"First message stored for thread {thread.id} (not sent)")
+
+    starter_content = starter.content
+    initial_situation = await generate_scene_summary(char_data, starter_content)
+
+    explicit_location = char_data.get("location") or char_data.get("scenario")
+    if explicit_location and explicit_location.lower() != "unknown":
+        location = explicit_location
+    else:
+        location = await infer_location_from_character(char_data)
+
+    conv_store.set_thread_situation(thread.id, initial_situation, location)
+    logger.info(f"Initial situation set: {initial_situation[:100]}...")
+
+    await process_conversation_message(starter, is_starter=True)
+
+
+async def handle_conversation_thread(thread: discord.Thread, starter: discord.Message):
+    thread_types[thread.id] = "conversation"
+    await create_initial_system_prompt(thread, starter, send_first_mes=False)
+    conv_store.set_thread_situation(thread.id, "Conversation started.", None)
+    await process_conversation_message(starter, is_starter=True)
+
+
+async def handle_question_thread(thread: discord.Thread, starter: discord.Message):
+    thread_types[thread.id] = "question"
+    await create_initial_system_prompt(thread, starter, send_first_mes=False)
+    conv_store.set_thread_situation(thread.id, "Question started.", None)
+
+    file_summary = None
+    documents_added = False
+    if starter.attachments and ENABLE_EMBEDDER and rag_engine:
+        file_infos = []
+        for att in starter.attachments:
+            if any(
+                att.filename.lower().endswith(ext)
+                for ext in [".txt", ".pdf", ".docx", ".doc"]
+            ):
+                loop = asyncio.get_event_loop()
+                try:
+                    text = await loop.run_in_executor(
+                        None, extract_text_from_attachment, att
+                    )
+                except Exception as e:
+                    logger.error(f"Failed to extract text from {att.filename}: {e}")
+                    continue
+                if text:
+                    doc_id = f"thread_{thread.id}_{att.id}"
+                    rag_engine.add_document(
+                        doc_id,
+                        text,
+                        metadata={"filename": att.filename},
+                        thread_id=thread.id,
+                    )
+                    documents_added = True
+                    preview = text[:1000] + ("..." if len(text) > 1000 else "")
+                    file_infos.append(
+                        {"filename": att.filename, "content_preview": preview}
+                    )
+        if file_infos:
+            file_summary = await summarize_documents(file_infos)
+            if len(file_summary) > 1024:
+                file_summary = file_summary[:1021] + "..."
+
+    intro_embed = discord.Embed(
+        title="Research Thread",
+        description=starter.content[:2000],
+        color=0x3498DB,
+        timestamp=starter.created_at,
+    )
+    intro_embed.set_author(
+        name=starter.author.display_name, icon_url=starter.author.display_avatar.url
+    )
+    if file_summary:
+        intro_embed.add_field(
+            name="Attached Documents", value=file_summary, inline=False
+        )
+    else:
+        intro_embed.add_field(
+            name="Documents", value="No documents attached.", inline=False
+        )
+
+    await thread.send(embed=intro_embed)
+    logger.info(f"Sent question intro embed for thread {thread.id}")
+
+    if not documents_added:
+        await answer_question_in_thread(starter, is_starter=True)
+
+
+async def handle_image_thread(thread: discord.Thread, starter: discord.Message):
+    if not sd_client:
+        await thread.send("Image generation is not configured.")
+        return
+    content = starter.content
+    prompt = content
+    steps = 20
+    cfg = 7.0
+    negative = ""
+    if "|" in content:
+        parts = content.split("|", 1)
+        prompt = parts[0].strip()
+        params = parts[1].strip()
+        for param in params.split(","):
+            param = param.strip()
+            if param.startswith("steps:"):
+                try:
+                    steps = int(param.split(":")[1])
+                except:
+                    pass
+            elif param.startswith("cfg:"):
+                try:
+                    cfg = float(param.split(":")[1])
+                except:
+                    pass
+            elif param.startswith("negative:"):
+                negative = param.split(":", 1)[1].strip()
+    await thread.send(f"Generating image for: {prompt}...")
+    try:
+        img_bytes = await sd_client.generate(
+            prompt, negative_prompt=negative, steps=steps, cfg=cfg
+        )
+        file = discord.File(BytesIO(img_bytes), filename="image.png")
+        embed = discord.Embed(title="Generated Image", description=f"Prompt: {prompt}")
+        embed.set_image(url="attachment://image.png")
+        await thread.send(embed=embed, file=file)
+    except Exception as e:
+        await thread.send(f"Image generation failed: {e}")
+
+
+# ==================== Conversation Processing ====================
+
+
+async def generate_question_response(interaction: discord.Interaction, prompt: str):
+    await interaction.response.defer()
+    context_chunks = []
+    if rag_engine and ENABLE_EMBEDDER:
+        try:
+            context_chunks = rag_engine.query(prompt)
+        except Exception as e:
+            logger.warning(f"RAG query failed: {e}")
+    search_results = []
+    if web_search:
+        try:
+            search_results = await web_search.search(prompt)
+        except Exception as e:
+            logger.warning(f"Web search failed: {e}")
+    current_date = datetime.now().strftime("%Y-%m-%d")
+    system_content = f"Today's date is {current_date}. You are a helpful research assistant. Answer the user's question. Always write in the same language as the user's last message."
+    context_parts = []
+    if context_chunks:
+        context_parts.append("Relevant documents:\n" + "\n\n".join(context_chunks))
+    if search_results:
+        search_text = "\n".join(
+            [f"- {r['title']}: {r['snippet']} ({r['link']})" for r in search_results]
+        )
+        context_parts.append("Web search results:\n" + search_text)
+    if context_parts:
+        system_content = (
+            "Use the following information if relevant:\n\n"
+            + "\n\n".join(context_parts)
+            + "\n\n"
+            + system_content
+        )
+    messages = [
+        {"role": "system", "content": system_content},
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.7, max_tokens=800)
+        content = response["choices"][0]["message"]["content"]
+        answer, thought = extract_thought_and_answer(content)
+        answer_chunks = (
+            split_string_into_chunks(answer, 4096)
+            if not is_empty_or_null(answer)
+            else []
+        )
+        thought_chunks = (
+            split_string_into_chunks(thought, 1024)
+            if not is_empty_or_null(thought)
+            else []
+        )
+        await show_generated_answer(
+            interaction, "Answer", answer_chunks, thought_chunks, prompt
+        )
+        if search_results or context_chunks:
+            source_embeds = build_sources_embeds(search_results, context_chunks)
+            for embed in source_embeds:
+                await interaction.followup.send(embed=embed)
+    except Exception as e:
+        logger.error(f"Error in generate_question_response: {e}")
+        await interaction.followup.send(f"Error: {e}")
+
+
+async def process_conversation_message(
+    message: discord.Message, is_starter: bool = False
+):
+    if message.id in processed_messages:
+        logger.debug(f"Skipping already processed message {message.id}")
+        return
+    processed_messages.add(message.id)
+    if len(processed_messages) > 1000:
+        processed_messages.clear()
+
+    thread_id = message.channel.id
+    thread = message.channel
+    thread_type = thread_types.get(thread_id)
+    logger.info(
+        f"Processing message in thread {thread_id}, type={thread_type}, is_starter={is_starter}"
+    )
+
+    # Only roleplay gets narrator and situation updates
+    enable_narrator = ENABLE_NARRATOR and thread_type == "roleplay"
+    enable_situation = thread_type == "roleplay"
+
+    def truncate_field(text: str, max_len: int = 1024) -> str:
+        if len(text) > max_len:
+            return text[: max_len - 3] + "..."
+        return text
+
+    # --- Starter scene embed (only for roleplay) ---
+    if is_starter and thread_type == "roleplay":
+        thread_context = conv_store.get_thread_situation(thread_id)
+        situation = thread_context.get("situation") if thread_context else None
+        location = thread_context.get("location") if thread_context else None
+        scenario = None
+        char_info = thread_character_data.get(thread_id, {})
+        char_data = char_info.get("data", {})
+        scenario = char_data.get("scenario", "No scenario set")
+        scene_embed = discord.Embed(
+            title="Scene",
+            description="The story begins...",
+            color=0x00AEEF,
+            timestamp=message.created_at,
+        )
+        if scenario:
+            scene_embed.add_field(
+                name="Scenario", value=truncate_field(scenario), inline=False
+            )
+        if situation:
+            scene_embed.add_field(
+                name="Initial Situation", value=truncate_field(situation), inline=False
+            )
+        if location:
+            scene_embed.add_field(
+                name="Location", value=truncate_field(location), inline=False
+            )
+        await message.channel.send(embed=scene_embed)
+        logger.info(f"Sent scene embed for starter message in thread {thread_id}")
+
+    # --- User message handling (reply with embed, preserve original) ---
+    if not is_starter:
+        # Generate narrator summary (if enabled) for the user embed only
+        narrator_summary = (
+            await generate_narrator_summary(
+                message.content, message.author.display_name
+            )
+            if enable_narrator
+            else None
+        )
+
+        # Create embed WITHOUT the user's message content (no description)
+        user_embed = discord.Embed(
+            color=0x2ECC71,
+            timestamp=message.created_at,
+        )
+
+        user_embed.title = "Narrator:"
+
+        if narrator_summary:
+            if len(narrator_summary) > 1024:
+                narrator_summary = narrator_summary[:1021] + "..."
+            user_embed.add_field(name="Summary", value=narrator_summary, inline=False)
+
+        # Add current situation and location to the user embed (for roleplay only)
+        thread_context = (
+            conv_store.get_thread_situation(thread_id) if enable_situation else None
+        )
+        if enable_situation and thread_context:
+            if thread_context.get("situation"):
+                user_embed.add_field(
+                    name="Current Situation",
+                    value=truncate_field(thread_context["situation"]),
+                    inline=False,
+                )
+            if thread_context.get("location") and thread_context["location"]:
+                user_embed.add_field(
+                    name="Location",
+                    value=truncate_field(thread_context["location"]),
+                    inline=False,
+                )
+
+        total_before = conv_store.get_total_tokens(thread_id)
+        user_embed.add_field(name="Total Tokens", value=str(total_before), inline=True)
+
+        if len(user_embed.fields) > 5:
+            minimal_embed = discord.Embed(
+                color=0x2ECC71,
+                timestamp=message.created_at,
+            )
+            minimal_embed.set_author(
+                name=message.author.display_name,
+                icon_url=message.author.display_avatar.url,
+            )
+            minimal_embed.title = f"{message.author.display_name} says:"
+            if enable_situation and thread_context and thread_context.get("situation"):
+                minimal_embed.add_field(
+                    name="Current Situation",
+                    value=truncate_field(thread_context["situation"]),
+                    inline=False,
+                )
+            minimal_embed.add_field(
+                name="Total Tokens", value=str(total_before), inline=True
+            )
+            user_embed = minimal_embed
+
+        await message.reply(embed=user_embed, mention_author=False)
+        logger.debug("User message replied with embed (original preserved)")
+
+    else:
+        logger.debug("Starter message preserved (scene embed already sent)")
+
+    # --- Retrieve context for the AI model (no narrative extras) ---
+    retrieved_summaries = []
+    if memory_manager and ENABLE_EMBEDDER:
+        retrieved_summaries = (
+            await memory_manager.query_relevant_summaries(thread_id, message.content)
+            or []
+        )
+        logger.debug(f"Retrieved {len(retrieved_summaries)} summaries from vector DB")
+
+    # Rerank if enabled (optional)
+    if reranker is not None and retrieved_summaries:
+        try:
+            pairs = [[message.content, summary] for summary in retrieved_summaries]
+            scores = await reranker.predict(pairs)
+            scored = sorted(
+                zip(retrieved_summaries, scores), key=lambda x: x[1], reverse=True
+            )
+            top_k = int(os.getenv("RERANKER_TOP_K", "5"))
+            retrieved_summaries = [s for s, _ in scored[:top_k]]
+            logger.debug(f"Reranked summaries: kept {len(retrieved_summaries)}")
+        except Exception as e:
+            logger.error(f"Reranking failed: {e}")
+
+    relevant_summaries = retrieved_summaries
+
+    last_messages = conv_store.get_recent_messages(thread_id, limit=4) or []
+    logger.debug(f"Last {len(last_messages)} messages retrieved from DB")
+
+    history = conversation_history.get(thread_id, [])
+    if not history:
+        logger.warning(f"No conversation history for thread {thread_id}")
+        return
+
+    # Build system content for the model – only persona and summaries
+    if thread_type == "roleplay":
+        char_data = thread_character_data.get(thread_id, {}).get("data", {})
+        # The system prompt was already built and stored in history[0] during thread creation
+        system_content = history[0]["content"]  # This already includes style formatting
+    else:
+        system_content = history[0]["content"]  # original system prompt for other types
+
+    if relevant_summaries:
+        system_content += "\n\nRelevant conversation summaries:\n" + "\n".join(
+            relevant_summaries
+        )
+
+    # No situation/location here – they are for display only
+
+    # Add language instruction
+    system_content += (
+        "\n\nIMPORTANT: Always respond in the same language as the user's last message."
+    )
+
+    system_content += "\n\nIMPORTANT: Respond in plain text only. Do not use JSON or any structured format. Write natural dialogue and actions."
+
+    prompt_messages = [{"role": "system", "content": system_content}]
+    prompt_messages.extend(last_messages)
+    prompt_messages.append({"role": "user", "content": message.content})
+    logger.info(f"Built standard prompt with {len(prompt_messages)} messages")
+
+    # --- Apply style formatting for roleplay threads ---
+    if thread_type == "roleplay":
+        style = thread_character_data.get(thread_id, {}).get("style", "default")
+        from model_styles import apply_style_to_messages, format_system_prompt
+
+        prompt_messages = apply_style_to_messages(style, prompt_messages, PROMPTS)
+        logger.debug(f"Applied style '{style}' to prompt messages")
+
+    # Save user message and token count
+    user_tokens = len(tiktoken.get_encoding("cl100k_base").encode(message.content))
+    conv_store.add_message(thread_id, "user", message.content, tokens=user_tokens)
+    logger.debug(f"User message saved, tokens={user_tokens}")
+
+    if thread_id in conversation_history:
+        conversation_history[thread_id].append(
+            {"role": "user", "content": message.content}
+        )
+    else:
+        conversation_history[thread_id] = [{"role": "user", "content": message.content}]
+
+    model = roleplay_model_override.get(thread_id, None)
+    try:
+        logger.info("Calling chat_completion with retry...")
+        # Get effective generation parameters (temperature, max_tokens, etc.)
+        effective_params = conv_store.get_effective_params(thread_id, thread_type)
+        effective_params.setdefault("max_tokens", 300)  # fallback, UI can override
+
+        require_dialogue = thread_type == "roleplay" and ENABLE_DIALOGUE_SPLIT
+        raw_reply = await generate_with_retry(
+            prompt_messages, model, effective_params, require_dialogue=require_dialogue
+        )
+        logger.info(f"AI response generated, length={len(raw_reply)}")
+        raw_reply_original = raw_reply
+
+        # Build context for self‑review (optional, uses user‑visible context)
+        context = f"Last user message: {message.content}\n"
+        last_assistant_msg = next(
+            (
+                m["content"]
+                for m in reversed(conversation_history.get(thread_id, []))
+                if m["role"] == "assistant"
+            ),
+            None,
+        )
+        if last_assistant_msg:
+            context += f"Last AI response: {last_assistant_msg}\n"
+
+        # Self‑review (if enabled) – only for roleplay
+        if (
+            thread_type == "roleplay"
+            and not is_analysis_response(raw_reply)
+            and ENABLE_SELF_REVIEW
+        ):
+            char_name = thread_character_data.get(thread_id, {}).get(
+                "name", "Character"
+            )
+            user_name = message.author.display_name
+            reviewed = await self_review_response(
+                raw_reply, char_name, user_name, context, last_assistant_msg
+            )
+            if is_analysis_response(reviewed):
+                logger.warning("Self‑review produced analysis; using original.")
+                raw_reply = raw_reply_original
+            else:
+                raw_reply = reviewed
+                logger.info("Self‑review applied successfully.")
+        elif ENABLE_SELF_REVIEW:
+            logger.debug("Self‑review skipped (not roleplay or analysis detected).")
+
+        assistant_tokens = len(tiktoken.get_encoding("cl100k_base").encode(raw_reply))
+        conv_store.add_message(
+            thread_id, "assistant", raw_reply, tokens=assistant_tokens
+        )
+        conversation_history[thread_id].append(
+            {"role": "assistant", "content": raw_reply}
+        )
+
+        total_tokens = (
+            conv_store.get_total_tokens(thread_id) + user_tokens + assistant_tokens
+        )
+        logger.info(f"Total tokens for thread: {total_tokens}")
+
+        # --- Update situation and location (display only) ---
+        if enable_situation:
+            new_situation = await generate_situation_summary(message.content, raw_reply)
+            recent_msgs = [m["content"] for m in last_messages]
+            new_location = await extract_location_from_text(raw_reply, recent_msgs)
+
+            current = conv_store.get_thread_situation(thread_id)
+            location = current["location"] if current else None
+            if new_location:
+                location = new_location
+                logger.info(f"Location updated to: {location}")
+            elif not location:
+                if thread_type == "roleplay":
+                    char_data = thread_character_data.get(thread_id, {}).get("data", {})
+                    explicit_location = char_data.get("location") or char_data.get(
+                        "scenario"
+                    )
+                    if explicit_location and explicit_location.lower() != "unknown":
+                        location = explicit_location
+                    else:
+                        location = await infer_location_from_character(char_data)
+                else:
+                    location = None
+
+            conv_store.set_thread_situation(thread_id, new_situation, location)
+
+        # --- Attachments (image/audio) ---
+        files = []
+        embed_with_image = None
+        if has_tag(thread, "image-response") and sd_client:
+            try:
+                img_bytes = await sd_client.generate(raw_reply)
+                files.append(discord.File(BytesIO(img_bytes), filename="image.png"))
+                embed_with_image = 0
+                logger.info("Image generated and attached")
+            except Exception as e:
+                logger.error(f"Image generation failed: {e}")
+
+        if has_tag(thread, "audio-response") and tts_client:
+            try:
+                audio_bytes = await tts_client.synthesize(raw_reply)
+                if audio_bytes:
+                    files.append(
+                        discord.File(BytesIO(audio_bytes), filename="response.mp3")
+                    )
+                    logger.info("Audio generated and attached")
+            except Exception as e:
+                logger.error(f"TTS failed: {e}")
+
+        # --- Send response (formatted for user) ---
+        if thread_type == "roleplay":
+            char_name = thread_character_data.get(thread_id, {}).get(
+                "name", "Character"
+            )
+            avatar_url = thread_character_data.get(thread_id, {}).get("avatar_url")
+            await send_formatted_roleplay_message(
+                thread=thread,
+                raw_text=raw_reply,
+                char_name=char_name,
+                avatar_url=avatar_url,
+                total_tokens=total_tokens,
+                files=files,
+                context=context,  # passed for potential future use
+            )
+        else:
+            # Non‑roleplay (conversation or question) – use simple embed formatter
+            embed_data = await format_response_as_embed(raw_reply, thread_type) or {}
+            embed = discord.Embed(
+                title=embed_data.get("title", "Response"),
+                description=embed_data.get("description", raw_reply[:2000]),
+                color=embed_data.get("color", 0x00AEEF),
+            )
+            for field in embed_data.get("fields") or []:
+                embed.add_field(
+                    name=field.get("name", ""),
+                    value=field.get("value", ""),
+                    inline=False,
+                )
+
+            if emotion_detector:
+                emotion_footer = emotion_detector.get_emotion_footer(raw_reply)
+                if emotion_footer:
+                    embed.set_footer(text=emotion_footer)
+            else:
+                embed.set_footer(text=f"Total tokens: {total_tokens}")
+
+            if embed_with_image == 0:
+                embed.set_image(url="attachment://image.png")
+
+            if thread_id in thread_webhooks:
+                webhook = thread_webhooks[thread_id]
+                char_name = thread_character_data.get(thread_id, {}).get(
+                    "name", "Character"
+                )
+                avatar_url = thread_character_data.get(thread_id, {}).get("avatar_url")
+                await webhook.send(
+                    embed=embed,
+                    files=files,
+                    username=char_name,
+                    avatar_url=avatar_url,
+                    thread=thread,
+                )
+            else:
+                await message.channel.send(embed=embed, files=files)
+            logger.info("Sent single embed")
+
+        # --- Trigger summarization (async) ---
+        total_msgs = len(conversation_history.get(thread_id, []))
+        if total_msgs % 10 == 0 and ENABLE_EMBEDDER:
+            asyncio.create_task(summarize_conversation(thread_id))
+            logger.info("Summarization task triggered")
+
+    except Exception as e:
+        logger.error(f"Error in process_conversation_message: {e}", exc_info=True)
+        await message.channel.send(f"Error: {e}")
+
+
+async def answer_question_in_thread(message: discord.Message, is_starter: bool = False):
+    if message.id in processed_messages:
+        logger.debug(f"Skipping already processed message {message.id}")
+        return
+    processed_messages.add(message.id)
+    if len(processed_messages) > 1000:
+        processed_messages.clear()
+
+    thread_id = message.channel.id
+    thread = message.channel
+
+    if not is_starter:
+        # No narrator/situation fields for question threads
+        user_embed = discord.Embed(
+            description="",  # intentionally empty – user message is already shown
+            color=0x3498DB,
+            timestamp=message.created_at,
+        )
+        user_embed.set_author(
+            name=message.author.display_name, icon_url=message.author.display_avatar.url
+        )
+        total_before = conv_store.get_total_tokens(thread_id)
+        user_embed.add_field(name="Total Tokens", value=str(total_before), inline=True)
+        await message.reply(embed=user_embed, mention_author=False)
+    else:
+        logger.info(
+            f"Processing starter question for thread {thread_id} (keeping original)"
+        )
+
+    async with message.channel.typing():
+        prompt = message.content
+
+        relevant_summaries = []
+        if memory_manager and ENABLE_EMBEDDER:
+            summaries = await memory_manager.query_relevant_summaries(thread_id, prompt)
+            if summaries:
+                relevant_summaries = summaries
+
+        last_messages = conv_store.get_recent_messages(thread_id, limit=4) or []
+
+        context_chunks = []
+        if rag_engine and ENABLE_EMBEDDER:
+            try:
+                context_chunks = rag_engine.query(prompt, thread_id=thread_id)
+            except Exception as e:
+                logger.warning(f"RAG query failed: {e}")
+
+        search_results = []
+        if web_search:
+            try:
+                search_results = await web_search.search(prompt)
+            except Exception as e:
+                logger.warning(f"Web search failed: {e}")
+
+        current_date = datetime.now().strftime("%Y-%m-%d")
+        system_content = f"Today's date is {current_date}. You are a helpful research assistant. Answer the user's question. Always write in the same language as the user's last message."
+
+        context_parts = []
+        if context_chunks:
+            context_parts.append("Relevant documents:\n" + "\n\n".join(context_chunks))
+        if search_results:
+            search_text = "\n".join(
+                [
+                    f"- {r['title']}: {r['snippet']} ({r['link']})"
+                    for r in search_results
+                ]
+            )
+            context_parts.append("Web search results:\n" + search_text)
+        if relevant_summaries:
+            context_parts.append(
+                "Relevant conversation summaries:\n" + "\n".join(relevant_summaries)
+            )
+
+        if context_parts:
+            system_content = (
+                "Use the following information if relevant:\n\n"
+                + "\n\n".join(context_parts)
+                + "\n\n"
+                + system_content
+            )
+
+        messages = (
+            [{"role": "system", "content": system_content}]
+            + last_messages
+            + [{"role": "user", "content": prompt}]
+        )
+
+        user_tokens = len(tiktoken.get_encoding("cl100k_base").encode(prompt))
+        conv_store.add_message(thread_id, "user", prompt, tokens=user_tokens)
+
+        if thread_id in conversation_history:
+            conversation_history[thread_id].append({"role": "user", "content": prompt})
+        else:
+            conversation_history[thread_id] = [{"role": "user", "content": prompt}]
+
+        try:
+            effective_params = conv_store.get_effective_params(thread_id, "question")
+            effective_params.setdefault("max_tokens", 1024)
+
+            response = await chat_completion(messages, **effective_params)
+            raw_reply = response["choices"][0]["message"]["content"]
+
+            assistant_tokens = len(
+                tiktoken.get_encoding("cl100k_base").encode(raw_reply)
+            )
+            conv_store.add_message(
+                thread_id, "assistant", raw_reply, tokens=assistant_tokens
+            )
+            conversation_history[thread_id].append(
+                {"role": "assistant", "content": raw_reply}
+            )
+
+            total_tokens = (
+                conv_store.get_total_tokens(thread_id) + user_tokens + assistant_tokens
+            )
+
+            # No situation update for question threads
+
+            if len(raw_reply) <= 2000:
+                await message.channel.send(raw_reply)
+            else:
+                chunks = split_string_into_chunks(raw_reply, 2000)
+                for chunk in chunks:
+                    await message.channel.send(chunk)
+
+            await message.channel.send(f"*Total tokens: {total_tokens}*")
+
+            if search_results or context_chunks:
+                source_embeds = build_sources_embeds(search_results, context_chunks)
+                for embed in source_embeds:
+                    await message.channel.send(embed=embed)
+
+            total_msgs = len(conversation_history.get(thread_id, []))
+            if total_msgs % 10 == 0 and ENABLE_EMBEDDER:
+                asyncio.create_task(summarize_conversation(thread_id))
+
+        except Exception as e:
+            logger.error(f"Error in answer_question_in_thread: {e}")
+            await message.channel.send(f"Error: {e}")
+
+
+# ==================== Thread Restoration ====================
+
+
+async def restore_webhook_for_thread(thread: discord.Thread):
+    if thread.id in thread_webhooks:
+        return
+
+    parent = thread.parent
+    webhooks = await parent.webhooks()
+    if webhooks:
+        thread_webhooks[thread.id] = webhooks[0]
+        logger.info(f"Reused existing webhook for thread {thread.id}")
+        return
+
+    char_info = conv_store.get_character_info(thread.id)
+    if char_info:
+        name = char_info["name"]
+        avatar_url = char_info.get("avatar_url")
+        if name.lower() == "character":
+            try:
+                starter = await thread.fetch_message(thread.id)
+                for att in starter.attachments:
+                    if att.filename.lower().endswith(".png"):
+                        image_bytes = await att.read()
+                        char_data = extract_character_card(image_bytes)
+                        if char_data:
+                            inferred = await infer_character_name(char_data)
+                            if inferred and inferred.lower() != "character":
+                                name = inferred
+                                conv_store.set_character_info(
+                                    thread.id, name, avatar_url
+                                )
+                                break
+            except Exception as e:
+                logger.warning(f"Could not re-extract for thread {thread.id}: {e}")
+    else:
+        try:
+            starter = await thread.fetch_message(thread.id)
+        except discord.NotFound:
+            logger.warning(f"Starter not found for thread {thread.id}")
+            return
+        char_data = None
+        avatar_url = None
+        for att in starter.attachments:
+            if att.filename.lower().endswith(".png"):
+                image_bytes = await att.read()
+                char_data = extract_character_card(image_bytes)
+                if char_data:
+                    avatar_url = att.url
+                    break
+        if not char_data:
+            logger.warning(f"No character card in thread {thread.id}")
+            return
+        name = char_data.get("name", "Character").strip()
+        if not name or name.lower() == "character":
+            inferred = await infer_character_name(char_data)
+            if inferred and inferred.lower() != "character":
+                name = inferred
+                char_data["name"] = inferred
+        conv_store.set_character_info(thread.id, name, avatar_url)
+        conv_store.set_character_data(thread.id, char_data)
+
+    webhook = await parent.create_webhook(name=name)
+    thread_webhooks[thread.id] = webhook
+    thread_character_data[thread.id] = {
+        "name": name,
+        "avatar_url": avatar_url,
+        "data": char_data if "char_data" in locals() else {},
+    }
+    logger.info(f"Created webhook for thread {thread.id} with name '{name}'")
+
+
+async def load_character_data_for_thread(thread_id: int):
+    full_data = conv_store.get_character_data(thread_id)
+    if full_data:
+        if thread_id not in thread_character_data:
+            thread_character_data[thread_id] = {}
+        thread_character_data[thread_id]["data"] = full_data
+        char_info = conv_store.get_character_info(thread_id)
+        if char_info:
+            thread_character_data[thread_id]["name"] = char_info["name"]
+            thread_character_data[thread_id]["avatar_url"] = char_info.get("avatar_url")
+        else:
+            thread_character_data[thread_id]["name"] = full_data.get(
+                "name", "Character"
+            )
+        logger.info(f"Loaded full character data for thread {thread_id}")
+
+
+async def load_forum_threads():
+    if not FORUM_CHANNEL_ID:
+        return
+    channel = bot.get_channel(FORUM_CHANNEL_ID)
+    if not isinstance(channel, discord.ForumChannel):
+        logger.error(f"FORUM_CHANNEL_ID {FORUM_CHANNEL_ID} is not a forum channel")
+        return
+
+    logger.info(f"Loading threads from forum {channel.name}...")
+    active_threads = channel.threads
+    active_thread_ids = set()
+
+    for thread in active_threads:
+        active_thread_ids.add(thread.id)
+        tag_names = [tag.name.lower() for tag in thread.applied_tags]
+        if "image" in tag_names:
+            thread_types[thread.id] = "image"
+            tag = "image"
+            continue
+        elif "conversation" in tag_names:
+            thread_types[thread.id] = "conversation"
+            tag = "conversation"
+        elif "question" in tag_names:
+            thread_types[thread.id] = "question"
+            tag = "question"
+        elif "role-play" in tag_names or "roleplay" in tag_names:
+            thread_types[thread.id] = "roleplay"
+            roleplay_model_override[thread.id] = ROLEPLAY_MODEL
+            tag = "roleplay"
+        else:
+            continue
+
+        conv_store.set_thread_info(thread.id, thread.name, tag)
+
+        messages = conv_store.get_messages(thread.id)
+        if messages:
+            conversation_history[thread.id] = messages
+            logger.info(f"Loaded {len(messages)} messages for thread {thread.id}")
+        else:
+            try:
+                starter = await thread.fetch_message(thread.id)
+            except Exception as e:
+                logger.warning(f"Could not fetch starter for thread {thread.id}: {e}")
+                continue
+            await create_initial_system_prompt(thread, starter, send_first_mes=False)
+
+        if thread_types.get(thread.id) in ("roleplay", "conversation", "question"):
+            current_situation = conv_store.get_thread_situation(thread.id)
+            if not current_situation and messages:
+                assistant_msgs = [m for m in messages if m["role"] == "assistant"]
+                if assistant_msgs:
+                    last_assistant = assistant_msgs[-1]["content"]
+                    conv_store.set_thread_situation(thread.id, last_assistant[:200])
+                    logger.info(f"Backfilled situation for thread {thread.id}")
+                else:
+                    conv_store.set_thread_situation(thread.id, "Conversation started.")
+                    logger.info(f"Set default situation for thread {thread.id}")
+
+        if thread_types.get(thread.id) == "roleplay":
+            await restore_webhook_for_thread(thread)
+            await load_character_data_for_thread(thread.id)
+
+    db_thread_ids = conv_store.get_all_thread_ids()
+    orphaned = db_thread_ids - active_thread_ids
+    for tid in orphaned:
+        logger.info(f"Cleaning orphaned thread {tid}")
+        conv_store.delete_all_thread_data(tid)
+        for d in (
+            conversation_history,
+            thread_types,
+            roleplay_model_override,
+            thread_character_data,
+            thread_webhooks,
+        ):
+            d.pop(tid, None)
+
+
+# ==================== Load Prompts from Database ====================
+def load_prompts():
+    global PROMPTS
+    # Get all prompt names from defaults
+    default_names = [name for name in dir(default_prompts) if name.isupper()]
+    for name in default_names:
+        default_text = getattr(default_prompts, name)
+        stored = conv_store.get_prompt(name)
+        if stored:
+            PROMPTS[name] = stored
+        else:
+            PROMPTS[name] = default_text
+            # Optionally store default in DB
+            conv_store.set_prompt(name, default_text)
+
+
+# ==================== Document Helpers ====================
+import tempfile
+
+import docx
+import PyPDF2
+import requests
+
+
+def extract_text_from_attachment(attachment: discord.Attachment) -> str:
+    """Download and extract text from a file attachment (PDF, DOCX, TXT)."""
+    response = requests.get(attachment.url)
+    suffix = os.path.splitext(attachment.filename)[1]
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(response.content)
+        tmp_path = tmp.name
+    try:
+        if suffix.lower() == ".txt":
+            with open(tmp_path, "r", encoding="utf-8") as f:
+                return f.read()
+        elif suffix.lower() == ".pdf":
+            text = ""
+            with open(tmp_path, "rb") as f:
+                reader = PyPDF2.PdfReader(f)
+                for page in reader.pages:
+                    text += page.extract_text()
+            return text
+        elif suffix.lower() in [".docx", ".doc"]:
+            doc = docx.Document(tmp_path)
+            return "\n".join([para.text for para in doc.paragraphs])
+        else:
+            return ""
+    finally:
+        os.unlink(tmp_path)
+
+
+async def summarize_documents(file_infos: List[Dict]) -> str:
+    """Generate a concise summary of multiple documents."""
+    descriptions = []
+    for info in file_infos:
+        descriptions.append(f"File '{info['filename']}': {info['content_preview']}")
+    combined = "\n".join(descriptions)
+    prompt = PROMPTS["DOCUMENT_SUMMARY"].format(file_descriptions=combined)
+    messages = [
+        {
+            "role": "system",
+            "content": "You are a research assistant. Summarize the attached documents concisely. Always write in the same language as the user's last message.",
+        },
+        {"role": "user", "content": prompt},
+    ]
+    try:
+        response = await chat_completion(messages, temperature=0.3, max_tokens=2048)
+        summary = response["choices"][0]["message"]["content"].strip()
+        return summary
+    except Exception as e:
+        logger.error(f"Document summarization failed: {e}")
+        return "Unable to summarize documents."
+
+
+# ==================== Discord Events ====================
 
 
 @bot.event
 async def on_ready():
-    """
-    Event handler for when the bot is ready to receive events.
-    Syncs the bot's slash commands to the guild and prints the number of commands synced.
-    """
-    synced = await bot.tree.sync()
-    logger.info(f"Slash commands synced to guild. Commands: {len(synced)}")
+    global \
+        openai_client, \
+        rag_engine, \
+        sd_client, \
+        web_search, \
+        tts_client, \
+        memory_manager, \
+        emotion_detector, \
+        action_detector, \
+        reranker, \
+        conv_store, \
+        classifier
     logger.info(f"Logged in as {bot.user}")
+
+    openai_client = OpenAIClient(
+        OPENAI_API_BASE, OPENAI_API_KEY, OPENAI_MODEL, timeout=120
+    )
+
+    if SD_API_BASE:
+        sd_client = StableDiffusionClient(SD_API_BASE, SD_API_KEY)
+
+    search_provider = os.getenv("SEARCH_PROVIDER")
+    if search_provider:
+        search_api_key = os.getenv("SEARCH_API_KEY")
+        search_api_base = os.getenv("SEARCH_API_BASE")
+        web_search = WebSearch(search_provider, search_api_key, search_api_base)
+        logger.info(f"Web search initialised: {search_provider}")
+
+    if ENABLE_RERANKER:
+        try:
+            reranker_provider = os.getenv("RERANKER_PROVIDER", "sentence-transformers")
+            reranker_model = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
+            reranker_api_base = os.getenv("RERANKER_API_BASE")
+            reranker_api_key = os.getenv("RERANKER_API_KEY")
+            reranker = Reranker(
+                provider=reranker_provider,
+                model=reranker_model,
+                api_base=reranker_api_base,
+                api_key=reranker_api_key,
+            )
+            logger.info(f"Reranker initialised with provider {reranker_provider}")
+        except Exception as e:
+            logger.error(f"Failed to initialise reranker: {e}")
+            reranker = None
+    else:
+        reranker = None
+        logger.info("Reranker disabled")
+
+    if CLASSIFIER_ENABLED:
+        try:
+            classifier = ResponseClassifier(
+                provider=CLASSIFIER_PROVIDER,
+                model=CLASSIFIER_MODEL,
+                api_base=CLASSIFIER_API_BASE,
+                api_key=CLASSIFIER_API_KEY,
+            )
+            logger.info(f"Classifier initialised with provider {CLASSIFIER_PROVIDER}")
+        except Exception as e:
+            logger.error(f"Failed to initialise classifier: {e}")
+            classifier = None
+    else:
+        classifier = None
+        logger.info("Classifier disabled")
+
+    if TTS_API_BASE and TTSClient:
+        tts_client = TTSClient(TTS_API_BASE, TTS_API_KEY, TTS_MODEL)
+        logger.info("TTS client initialised")
+
+    if ACTION_DETECTOR_ENABLED:
+        try:
+            from action_detector import ActionDetector
+
+            action_detector = ActionDetector(model_path=ACTION_DETECTOR_MODEL_PATH)
+            logger.info(
+                f"Action detector initialised (model path: {ACTION_DETECTOR_MODEL_PATH})"
+            )
+        except Exception as e:
+            logger.error(f"Failed to load action detector: {e}")
+            action_detector = None
+    else:
+        action_detector = None
+        logger.info("Action detector disabled")
+
+    if RESET_DATABASE_ON_START and os.path.exists(CONVERSATION_DB_PATH):
+        try:
+            os.remove(CONVERSATION_DB_PATH)
+            logger.info("Conversation database reset (file removed)")
+        except Exception as e:
+            logger.error(f"Could not remove database file: {e}")
+
+    os.makedirs(os.path.dirname(CONVERSATION_DB_PATH), exist_ok=True)
+
+    conv_store = ConversationStore(db_path=CONVERSATION_DB_PATH)
+    conv_store.ensure_default_topic_params()
+
+    def ensure_writable(path):
+        try:
+            if not os.path.exists(path):
+                return True
+            current_mode = os.stat(path).st_mode
+            os.chmod(path, current_mode | stat.S_IWUSR)
+            with open(path, "a") as f:
+                pass
+            return True
+        except Exception as e:
+            logger.error(f"File {path} is not writable: {e}")
+            return False
+
+    if not ensure_writable(CONVERSATION_DB_PATH):
+        logger.error("Database file not writable. Exiting.")
+        return
+
+    # Load prompts from database
+    load_prompts()
+
+    if RESET_CHROMA_ON_START and os.path.exists(CHROMA_PERSIST_DIR):
+        shutil.rmtree(CHROMA_PERSIST_DIR)
+        logger.info("ChromaDB data reset")
+
+    if ENABLE_EMBEDDER and CHROMA_PERSIST_DIR:
+        embedder_config = get_embedder_config()
+        if embedder_config:
+            rag_engine = RAGEngine(
+                collection_name="default_collection",
+                embedder_config=embedder_config,
+                persist_directory=CHROMA_PERSIST_DIR,
+            )
+            logger.info("RAG engine initialised")
+        else:
+            logger.warning("Embedder config missing, RAG disabled")
+    else:
+        rag_engine = None
+        logger.info("RAG engine disabled (embedder off)")
+
+    if ENABLE_EMBEDDER and MemoryManager and CHROMA_PERSIST_DIR:
+        embedder_config = get_embedder_config()
+        if embedder_config:
+            memory_manager = MemoryManager(
+                collection_name=MEMORY_COLLECTION,
+                embedder_config=embedder_config,
+                persist_dir=MEMORY_PERSIST_DIR,
+            )
+            logger.info("Memory manager initialised")
+        else:
+            logger.warning("Embedder config missing, memory manager disabled")
+    else:
+        memory_manager = None
+        logger.info("Memory manager disabled")
+
+    if EmotionDetector:
+        try:
+            emotion_detector = EmotionDetector(model_path=EMOTION_MODEL_PATH)
+            logger.info("Emotion detector initialised")
+        except Exception as e:
+            logger.error(f"Failed to load emotion detector: {e}")
+            emotion_detector = None
+    else:
+        emotion_detector = None
+
+    if not conv_store.get_generation_params("global"):
+        default_global = {
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "max_tokens": 1024,
+            "frequency_penalty": 0.0,
+            "presence_penalty": 0.0,
+            "repetition_penalty": 1.0,
+        }
+        for attempt in range(3):
+            try:
+                conv_store.set_generation_params("global", None, default_global)
+                logger.info("Default global parameters set.")
+                break
+            except sqlite3.OperationalError as e:
+                logger.warning(f"Write attempt {attempt + 1} failed: {e}")
+                if attempt == 2:
+                    logger.error("Failed to set default global parameters.")
+                else:
+                    try:
+                        conv_store.close()
+                    except:
+                        pass
+                    conv_store = ConversationStore(db_path=CONVERSATION_DB_PATH)
+                    await asyncio.sleep(1)
+
+    await load_forum_threads()
+    # await bot.tree.sync()
 
 
 @bot.event
 async def on_disconnect():
-    """
-    Logs a warning when the bot disconnects from Discord and attempts to reconnect.
-    """
-    logger.warning("Bot disconnected from Discord. Attempting to reconnect...")
+    if openai_client:
+        await openai_client.close()
+    if conv_store:
+        conv_store.close()
+    logger.warning("Bot disconnected. Attempting to reconnect...")
 
 
 @bot.event
 async def on_resumed():
-    """
-    Event handler for when a bot's connection is resumed.
-    Logs a message indicating that the connection has been resumed.
-    """
     logger.info("Bot connection resumed.")
 
 
-def main():
-    """Main function to run the AI bot."""
-    if not all([DISCORD_TOKEN, OPENWEBUI_API_KEY, OPENWEBUI_API_BASE, MODEL_NAME]):
-        logger.info("Error: Missing required environment variables")
+@bot.event
+async def on_thread_create(thread: discord.Thread):
+    await asyncio.sleep(1)
+    try:
+        starter = await thread.fetch_message(thread.id)
+    except discord.NotFound:
         return
+    tag_names = [tag.name.lower() for tag in thread.applied_tags]
+    tag = None
+    if "image" in tag_names:
+        tag = "image"
+        await handle_image_thread(thread, starter)
+    elif "conversation" in tag_names:
+        tag = "conversation"
+        await handle_conversation_thread(thread, starter)
+    elif "question" in tag_names:
+        tag = "question"
+        await handle_question_thread(thread, starter)
+    elif "role-play" in tag_names or "roleplay" in tag_names:
+        tag = "roleplay"
+        await handle_roleplay_thread(thread, starter)
+    else:
+        return
+    if tag:
+        conv_store.set_thread_info(thread.id, thread.name, tag)
 
+
+@bot.event
+async def on_message(message: discord.Message):
+    if message.author.bot:
+        return
+    if (
+        isinstance(message.channel, discord.Thread)
+        and message.channel.id in thread_types
+    ):
+        ttype = thread_types[message.channel.id]
+        if ttype in ("conversation", "roleplay"):
+            await process_conversation_message(message)
+        elif ttype == "question":
+            await answer_question_in_thread(message)
+        return
+    await bot.process_commands(message)
+
+
+# ==================== Slash Commands ====================
+@bot.tree.command(name="question", description="Ask a question and get a text reply")
+@app_commands.describe(prompt="Your question")
+async def question_cmd(interaction: discord.Interaction, prompt: str):
+    await generate_question_response(interaction, prompt)
+
+
+@bot.tree.command(
+    name="get-model-name", description="Returns the name of the currently loaded LLM"
+)
+async def model_cmd(interaction: discord.Interaction):
+    await interaction.response.send_message(content=OPENAI_MODEL)
+
+
+@bot.command(name="sync")
+@commands.is_owner()
+async def sync(ctx):
+    await bot.tree.sync()
+    await ctx.send("Slash commands synced!")
+
+
+# ==================== Run ====================
+def main():
+    if not DISCORD_TOKEN:
+        logger.error("Missing DISCORD_TOKEN")
+        return
     bot.run(DISCORD_TOKEN)
 
 

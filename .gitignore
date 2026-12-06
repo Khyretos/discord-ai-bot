@@ -1,5 +1,11 @@
 scripts/.env
 scripts/__pycache__
-myenv
+.venv
 .prettierrc.json
 .continue
+.mypy_cache
+.vscode
+scripts/models/*
+scripts/nltk_data
+scripts/databases/*
+models/*

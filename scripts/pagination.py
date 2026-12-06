@@ -122,8 +122,6 @@ class Pagination(discord.ui.View):
                     interaction.message.channel.typing()
                     await self.generate_chat_response(interaction, field.value)
 
-        # await self.edit_page(interaction)
-
     async def on_timeout(self):
         # remove buttons on timeout
         message = await self.interaction.original_response()
