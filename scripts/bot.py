@@ -1355,13 +1355,7 @@ async def handle_roleplay_thread(thread: discord.Thread, starter: discord.Messag
         f"thread_character_data[{thread.id}]['name'] = {thread_character_data[thread.id]['name']}"
     )
 
-    parent = thread.parent
-    webhooks = await parent.webhooks()
-    if webhooks:
-        webhook = webhooks[0]
-    else:
-        webhook = await parent.create_webhook(name=char_name)
-    thread_webhooks[thread.id] = webhook
+    thread_webhooks[thread.id] = await own_webhook(thread.parent, char_name)
 
     # --- Build the system prompt using the selected style ---
     system_content = format_system_prompt(ROLEPLAY_MODEL_STYLE, char_data, PROMPTS)
@@ -2124,15 +2118,30 @@ async def answer_question_in_thread(message: discord.Message, is_starter: bool =
 # ==================== Thread Restoration ====================
 
 
+async def own_webhook(parent, create_name: Optional[str]):
+    """A webhook on `parent` that this bot owns (other apps' webhooks have no
+    token for us and fail with 'does not have a token'). Creates one when
+    create_name is given and none exists."""
+    try:
+        for wh in await parent.webhooks():
+            if wh.token and wh.user and bot.user and wh.user.id == bot.user.id:
+                return wh
+    except discord.Forbidden:
+        logger.warning(f"No permission to list webhooks in {parent}")
+    if create_name:
+        return await parent.create_webhook(name="Loquendo characters")
+    return None
+
+
 async def restore_webhook_for_thread(thread: discord.Thread):
     if thread.id in thread_webhooks:
         return
 
     parent = thread.parent
-    webhooks = await parent.webhooks()
-    if webhooks:
-        thread_webhooks[thread.id] = webhooks[0]
-        logger.info(f"Reused existing webhook for thread {thread.id}")
+    existing = await own_webhook(parent, None)
+    if existing:
+        thread_webhooks[thread.id] = existing
+        logger.info(f"Reused our webhook for thread {thread.id}")
         return
 
     char_info = conv_store.get_character_info(thread.id)
@@ -2603,7 +2612,8 @@ async def answer_in_ai_thread(
                 for i, r in enumerate(search_results, 1)
             )
             system += (
-                "\n\nAnswer using these web search results. Cite them inline as "
+                "\n\nAnswer the user's latest message using these web search "
+                "results; don't repeat earlier answers. Cite them inline as "
                 "[1], [2] and so on. If they don't answer the question, say so.\n\n"
                 + numbered
             )

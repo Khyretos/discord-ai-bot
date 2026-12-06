@@ -111,7 +111,7 @@ class Channel(Sender):
         self.label = name
 
     async def webhooks(self):
-        return [Webhook(self.label)]
+        return []  # no webhook of ours yet: the bot creates one
 
     async def create_webhook(self, name=None, **kw):
         return Webhook(self.label)
