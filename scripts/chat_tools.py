@@ -40,6 +40,7 @@ DEFAULT_TIMEOUT = 20
 FRIENDLY = {
     "web_search": "web search",
     "wiki_search": "offline Wikipedia",
+    "code_search": "Stack Overflow & docs",
     "search_stackoverflow": "Stack Overflow",
     "get_post": "Stack Overflow",
     "search_stackexchange": "Stack Exchange",
@@ -91,6 +92,27 @@ WIKI_SCHEMA = {
 }
 
 
+CODE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "code_search",
+        "description": (
+            "Search programming knowledge: Stack Overflow answers and official "
+            "developer documentation (Python, JavaScript, Rust, Java, C++, Linux "
+            "commands, game engines and more). Use it for any coding or tech question."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "the problem or API in a few words"},
+                "where": {"type": "string", "enum": ["both", "stackoverflow", "docs"]},
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
 class ChatTools:
     def __init__(self, web_search=None):
         self.web_search = web_search
@@ -124,6 +146,13 @@ class ChatTools:
             self.clients[name.strip()] = client
             for t in tools:
                 tname = t.get("name")
+                # Small models pick simple tools more reliably, so Stack Overflow
+                # and the docs are offered as one 'code_search' tool.
+                if tname in ("search_stackoverflow", "search_docs") and tname in self.allow:
+                    self.tool_server[tname] = name.strip()
+                    if not any(s["function"]["name"] == "code_search" for s in self.schemas):
+                        self.schemas.append(CODE_SCHEMA)
+                    continue
                 if name.strip() == "kiwix" and tname == "zim_query" and "zim_query" in self.allow:
                     self.tool_server["wiki_search"] = "kiwix"
                     self.schemas.append(WIKI_SCHEMA)
@@ -181,6 +210,20 @@ class ChatTools:
             if not server:
                 return f"unknown tool {name}", [], []
             client = self.clients[server]
+
+            if name == "code_search":
+                q = str(args.get("query", ""))[:200]
+                where = args.get("where") or "both"
+                parts = []
+                if where in ("both", "stackoverflow") and "search_stackoverflow" in self.tool_server:
+                    c = self.clients[self.tool_server["search_stackoverflow"]]
+                    r = await c.call_tool("search_stackoverflow", {"query": q, "limit": 3}, timeout)
+                    parts.append("## Stack Overflow\n" + r["text"][:3500])
+                if where in ("both", "docs") and "search_docs" in self.tool_server:
+                    c = self.clients[self.tool_server["search_docs"]]
+                    r = await c.call_tool("search_docs", {"query": q, "limit": 3}, timeout)
+                    parts.append("## Developer docs\n" + r["text"][:3500])
+                return _cut("\n\n".join(parts) or "code search is not available"), [], []
 
             if name == "wiki_search":
                 source = args.get("source") or "wikipedia"
