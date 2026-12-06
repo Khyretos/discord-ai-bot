@@ -2213,6 +2213,10 @@ async def load_forum_threads():
     for thread in active_threads:
         active_thread_ids.add(thread.id)
         tag_names = [tag.name.lower() for tag in thread.applied_tags]
+        if "search" in tag_names or "docs" in tag_names:
+            # history lives in the conversation store; nothing to rebuild
+            thread_types[thread.id] = "search" if "search" in tag_names else "docs"
+            continue
         if "image" in tag_names:
             thread_types[thread.id] = "image"
             tag = "image"
@@ -2455,6 +2459,31 @@ def doc_path(thread_id: int) -> str:
 async def send_long(channel, text: str):
     for chunk in split_string_into_chunks(text or "(no answer)", 2000):
         await channel.send(chunk)
+
+
+async def run_forum_mode(thread, message, mode: str, is_starter: bool):
+    """search / docs posts in the AI threads forum: each post is its own
+    investigation, with its own history. Same limits as the text channels."""
+    thread_types[thread.id] = mode
+    if not user_allowed(message.author):
+        return
+    if message.author.id in _user_busy:
+        await message.add_reaction("⏳")
+        return
+    if rate_limited(message.author.id):
+        await thread.send("Slow down a little, try again in a minute.")
+        return
+    _user_busy.add(message.author.id)
+    try:
+        if mode == "docs":
+            await handle_docs_message(message, thread, is_starter)
+        else:
+            await answer_in_ai_thread(message, thread, "search")
+    except Exception as e:
+        logger.error(f"Forum {mode} handler failed: {e}", exc_info=True)
+        await thread.send("Something went wrong while answering. Try again in a moment.")
+    finally:
+        _user_busy.discard(message.author.id)
 
 
 async def route_ai_channel_message(message: discord.Message) -> bool:
@@ -2915,9 +2944,15 @@ async def on_thread_create(thread: discord.Thread):
     tag = None
     if FORUM_CHANNEL_ID and thread.parent_id != FORUM_CHANNEL_ID:
         return  # threads in other channels are handled in on_message
-    if not FEATURE_ROLEPLAY:
+    if starter.author.bot:
         return
-    if "image" in tag_names:
+    if "search" in tag_names and FEATURE_SEARCH:
+        await run_forum_mode(thread, starter, "search", is_starter=True)
+        tag = "search"
+    elif "docs" in tag_names and FEATURE_DOCS:
+        await run_forum_mode(thread, starter, "docs", is_starter=True)
+        tag = "docs"
+    elif "image" in tag_names:
         if not FEATURE_IMAGE:
             await thread.send("Image generation is off for now.")
             return
@@ -2929,7 +2964,7 @@ async def on_thread_create(thread: discord.Thread):
     elif "question" in tag_names:
         tag = "question"
         await handle_question_thread(thread, starter)
-    elif "role-play" in tag_names or "roleplay" in tag_names:
+    elif ("role-play" in tag_names or "roleplay" in tag_names) and FEATURE_ROLEPLAY:
         tag = "roleplay"
         await handle_roleplay_thread(thread, starter)
     else:
@@ -2942,6 +2977,8 @@ async def on_thread_create(thread: discord.Thread):
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
+    if isinstance(message.channel, discord.Thread) and message.id == message.channel.id:
+        return  # a forum post's first message is handled by on_thread_create
     if await route_ai_channel_message(message):
         return
     if (
@@ -2949,6 +2986,9 @@ async def on_message(message: discord.Message):
         and message.channel.id in thread_types
     ):
         ttype = thread_types[message.channel.id]
+        if ttype in ("search", "docs"):
+            await run_forum_mode(message.channel, message, ttype, is_starter=False)
+            return
         if ttype in ("conversation", "roleplay"):
             await process_conversation_message(message)
         elif ttype == "question":

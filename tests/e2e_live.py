@@ -20,8 +20,6 @@ FIXTURES = sys.argv[1] if len(sys.argv) > 1 else "/e2e/fixtures"
 os.environ.setdefault("CONVERSATION_DB_PATH", tempfile.mkdtemp() + "/conv.db")
 os.environ["DOCS_DIR"] = tempfile.mkdtemp()
 os.environ["AI_CHAT_CHANNEL_ID"] = "9001"
-os.environ["AI_SEARCH_CHANNEL_ID"] = "9002"
-os.environ["AI_DOCS_CHANNEL_ID"] = "9003"
 os.environ["FORUM_CHANNEL_ID"] = "9004"
 os.environ["USER_RATE_LIMIT_PER_MIN"] = "100"
 sys.path.insert(0, "/app")
@@ -228,30 +226,45 @@ async def test_chat(kees):
     check("chat follows language switch", any(w in joined(out[2:]) for w in ("workbench", "build", "shelter", "house")))
 
 
+FORUM = Channel(9004, "🧵│ai-threads")
+
+
+async def forum_post(kees, title, tag, content, files=()):
+    """Create a forum post the way Discord does: a thread whose first
+    message has the thread's id, then fire on_message and on_thread_create."""
+    th = Thread(FORUM, title, tags=(tag,))
+    starter = Message(th, kees, content, [Attachment(f"{FIXTURES}/{f}") for f in files])
+    starter.id = th.id
+    th._starter = starter
+    await bot.on_message(starter)  # must be ignored (no double answer)
+    await bot.on_thread_create(th)
+    return th
+
+
 async def test_search(kees):
-    chan = Channel(9002, "🔎│ai-search")
     n = len(SENT)
     t0 = time.time()
-    m = Message(chan, kees, "What is the latest stable release of the Godot game engine and what are its headline features?")
-    await bot.route_ai_channel_message(m)
+    th = await forum_post(kees, "Godot release", "search",
+                          "What is the latest stable release of the Godot game engine and what are its headline features?")
+    first = len(since(n))
+    await bot.on_message(Message(th, kees, "And when is the next version expected? Use the sources."))
     out = since(n)
     show(f"SEARCH ({time.time() - t0:.1f}s)", out)
     text = joined(out)
     check("search answer cites sources inline", "[1]" in text)
     check("search sends a sources embed with real links", "[embed]" in text and "http" in text)
     check("search answer is on topic", "godot" in text)
+    check("search follow-up answered in the same post", len(out) > first and "godot" in joined(out[first:]) or "4." in joined(out[first:]))
+    check("search post answered once (starter not doubled)", sum(1 for w, t in out[:first] if "[embed]" not in t and t.strip()) >= 1 and first <= 4)
 
 
 async def test_docs(kees):
-    chan = Channel(9003, "📄│ai-docs")
     # PDF + follow-up
     n = len(SENT)
     t0 = time.time()
-    m = Message(chan, kees, "", [Attachment(f"{FIXTURES}/handbook.pdf")])
-    await bot.route_ai_channel_message(m)
-    th = m.thread
+    th = await forum_post(kees, "Server handbook", "docs", "", ["handbook.pdf"])
     q = Message(th, kees, "What time does the Valheim server restart, and what is the 2027 donation goal?")
-    await bot.route_ai_channel_message(q)
+    await bot.on_message(q)
     out = since(n)
     show(f"DOCS PDF ({time.time() - t0:.1f}s)", out)
     text = joined(out)
@@ -262,10 +275,9 @@ async def test_docs(kees):
     # DOCX in Spanish
     n = len(SENT)
     t0 = time.time()
-    m = Message(chan, kees, "Resúmelo en español, por favor.", [Attachment(f"{FIXTURES}/meeting.docx")])
-    await bot.route_ai_channel_message(m)
-    q = Message(m.thread, kees, "Who buys the SSD, by when, and for how much?")
-    await bot.route_ai_channel_message(q)
+    th = await forum_post(kees, "Meeting notes", "docs", "Resúmelo en español, por favor.", ["meeting.docx"])
+    q = Message(th, kees, "Who buys the SSD, by when, and for how much?")
+    await bot.on_message(q)
     out = since(n)
     show(f"DOCS DOCX ({time.time() - t0:.1f}s)", out)
     ans = joined(out[-1:])
@@ -275,10 +287,9 @@ async def test_docs(kees):
     # Image
     n = len(SENT)
     t0 = time.time()
-    m = Message(chan, kees, "How much did I pay in total and for what?", [Attachment(f"{FIXTURES}/receipt.png")])
-    await bot.route_ai_channel_message(m)
-    q = Message(m.thread, kees, "How many cappuccinos were on it?")
-    await bot.route_ai_channel_message(q)
+    th = await forum_post(kees, "Receipt", "docs", "How much did I pay in total and for what?", ["receipt.png"])
+    q = Message(th, kees, "How many cappuccinos were on it?")
+    await bot.on_message(q)
     out = since(n)
     show(f"DOCS IMAGE ({time.time() - t0:.1f}s)", out)
     check("image text read (total 13.70)", "13.70" in joined(out) or "13,70" in joined(out))
@@ -286,15 +297,11 @@ async def test_docs(kees):
 
 
 async def test_roleplay(kees):
-    forum = Channel(9004, "🎭│ai-roleplay")
     n = len(SENT)
     t0 = time.time()
-    th = Thread(forum, "Rainy café", tags=("role-play",))
-    starter = Message(th, kees, "*I shake the rain off my coat and sit down across from you.* Detective, you wanted to see me?",
-                      [Attachment(f"{FIXTURES}/card.png")])
-    starter.id = th.id
-    th._starter = starter
-    await bot.on_thread_create(th)
+    th = await forum_post(kees, "Rainy café", "role-play",
+                          "*I shake the rain off my coat and sit down across from you.* Detective, you wanted to see me?",
+                          ["card.png"])
     char = bot.thread_character_data.get(th.id, {})
     data = char.get("data", {})
     print(f"\n  card parsed: name={char.get('name')!r} desc={len(data.get('description', ''))} chars "
