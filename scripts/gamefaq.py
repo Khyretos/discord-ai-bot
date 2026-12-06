@@ -134,6 +134,19 @@ def platform_key(name: str) -> str:
     return ""
 
 
+def _words(text: str) -> set:
+    return {w.rstrip("s") for w in re.findall(r"[a-z0-9]+", (text or "").lower()) if len(w) > 1}
+
+
+def set_score(cs: dict, question: str) -> float:
+    """Best code match first; USA/World sets win ties (most players have those)."""
+    qw = _words(question)
+    best = max((len(qw & _words(c.get("desc", ""))) for c in cs.get("codes") or []), default=0)
+    f = cs.get("file", "")
+    region = 0.5 if re.search(r"\((USA|World)[,)]", f) else 0
+    return best + region
+
+
 def pick_game(games: List[dict], platform: str, question: str = "") -> Optional[dict]:
     if not games:
         return None
@@ -210,13 +223,23 @@ def working_page(info: dict) -> discord.Embed:
     return e
 
 
-def sources_page(info: dict, refs: List[str], web_results: List[dict]) -> discord.Embed:
-    lines = list(refs)
+def sources_pages(info: dict, refs: List[str]) -> List[discord.Embed]:
     src = info.get("source", {})
-    lines.append(f"• Game info and cover: [IGDB]({src.get('url') or 'https://www.igdb.com'}) · fetched {src.get('fetched', today())}")
-    e = discord.Embed(title=f"📜 Sources · {info['title']}", description=clip("\n".join(lines), DESC_MAX), color=GREY)
-    e.set_footer(text=f"Guides and codes stay their authors' work · looked up {today()}")
-    return e
+    lines = list(refs) + [f"• Game info and cover: [IGDB]({src.get('url') or 'https://www.igdb.com'}) · fetched {src.get('fetched', today())}"]
+    pages, cur = [], ""
+    for l in lines:
+        if cur and len(cur) + len(l) + 1 > 3000:
+            pages.append(cur)
+            cur = ""
+        cur += l + "\n"
+    if cur:
+        pages.append(cur)
+    out = []
+    for p in pages:
+        e = discord.Embed(title=f"📜 Sources · {info['title']}", description=p.strip(), color=GREY)
+        e.set_footer(text=f"Guides and codes stay their authors' work · looked up {today()}")
+        out.append(e)
+    return out
 
 def cheat_pages(info: dict, cheats: dict) -> List[discord.Embed]:
     sets = cheats.get("sets") or []
@@ -265,37 +288,67 @@ def web_page(info: dict, results: List[dict]) -> Optional[discord.Embed]:
 
 
 class Pager(discord.ui.View):
-    """Answer first. ◀ ▶ page through the answer and its detail pages (guides, cheats,
-    web); 🎮 shows the game info, 📜 the sources. Pressing 🎮 or 📜 again goes back."""
+    """Three tabs: 💬 Answer (open by default), 🎮 Game info, 📜 Sources. The active tab
+    is highlighted. ◀ n/N ▶ show under the tabs only when the active tab has more than
+    one page, and page through that tab alone."""
+
+    TABS = (("answer", "Answer", "💬"), ("info", "Game info", "🎮"), ("sources", "Sources", "📜"))
 
     def __init__(self, info_page: discord.Embed):
         super().__init__(timeout=3600)
-        self.pages: List[discord.Embed] = []
-        self.info_page = info_page
-        self.sources: Optional[discord.Embed] = None
-        self.index = 0
-        self.mode = "pages"  # pages | info | sources
+        self.tabs: Dict[str, List[discord.Embed]] = {"answer": [], "info": [info_page], "sources": []}
+        self.pos: Dict[str, int] = {"answer": 0, "info": 0, "sources": 0}
+        self.tab = "answer"
         self.working = True
         self.message: Optional[discord.Message] = None
 
+    @property
+    def pages(self) -> List[discord.Embed]:
+        return self.tabs["answer"]
+
+    @pages.setter
+    def pages(self, v: List[discord.Embed]):
+        self.tabs["answer"] = v
+
+    def _button(self, label, style, row, disabled=False, emoji=None, cb=None) -> discord.ui.Button:
+        b = discord.ui.Button(label=label, style=style, row=row, disabled=disabled, emoji=emoji)
+        if cb:
+            b.callback = cb
+        self.add_item(b)
+        return b
+
     def render(self) -> discord.Embed:
-        if self.mode == "info":
-            e = self.info_page
-        elif self.mode == "sources" and self.sources is not None:
-            e = self.sources
-        else:
-            self.mode = "pages"
-            e = self.pages[self.index].copy()
-            total = f"{len(self.pages)}" if not self.working else f"{len(self.pages)}+, still working"
-            if len(self.pages) > 1 or self.working:
-                e.set_footer(text=f"Page {self.index + 1} of {total} · {e.footer.text or ''}"[:2048])
-        many = self.mode == "pages" and len(self.pages) > 1
-        self.prev.disabled = not many or self.index == 0
-        self.next.disabled = not many or self.index >= len(self.pages) - 1
-        self.info.style = discord.ButtonStyle.primary if self.mode == "info" else discord.ButtonStyle.secondary
-        self.src.style = discord.ButtonStyle.primary if self.mode == "sources" else discord.ButtonStyle.secondary
-        self.src.disabled = self.sources is None
+        pages = self.tabs[self.tab] or self.tabs["answer"]
+        i = min(self.pos[self.tab], len(pages) - 1)
+        n = len(pages)
+        e = pages[i].copy()
+        if self.tab == "answer" and self.working:
+            e.set_footer(text=f"Page {i + 1} of {n}+, still working · {e.footer.text or ''}"[:2048])
+        elif n > 1:
+            e.set_footer(text=f"Page {i + 1} of {n} · {e.footer.text or ''}"[:2048])
+
+        self.clear_items()
+        for key, label, emoji in self.TABS:
+            style = discord.ButtonStyle.primary if key == self.tab else discord.ButtonStyle.secondary
+            self._button(label, style, 0, disabled=not self.tabs[key], emoji=emoji, cb=self._tab_cb(key))
+        if n > 1:
+            self._button("◀", discord.ButtonStyle.secondary, 1, disabled=i == 0, cb=self._move_cb(-1))
+            self._button(f"{i + 1}/{n}", discord.ButtonStyle.secondary, 1, disabled=True)
+            self._button("▶", discord.ButtonStyle.secondary, 1, disabled=i >= n - 1, cb=self._move_cb(1))
         return e
+
+    def _tab_cb(self, key):
+        async def cb(interaction: discord.Interaction):
+            self.tab = key
+            await interaction.response.edit_message(embed=self.render(), view=self)
+        return cb
+
+    def _move_cb(self, step):
+        async def cb(interaction: discord.Interaction):
+            n = len(self.tabs[self.tab])
+            self.pos[self.tab] = max(0, min(n - 1, self.pos[self.tab] + step))
+            await interaction.response.edit_message(embed=self.render(), view=self)
+        return cb
 
     async def refresh(self):
         if self.message:
@@ -303,33 +356,6 @@ class Pager(discord.ui.View):
                 await self.message.edit(embed=self.render(), view=self)
             except discord.HTTPException as ex:
                 logger.warning(f"gamefaq: edit failed: {ex}")
-
-    async def show(self, interaction: discord.Interaction):
-        await interaction.response.edit_message(embed=self.render(), view=self)
-
-    @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
-    async def prev(self, interaction: discord.Interaction, _):
-        if self.mode == "pages":
-            self.index = max(0, self.index - 1)
-        self.mode = "pages"
-        await self.show(interaction)
-
-    @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
-    async def next(self, interaction: discord.Interaction, _):
-        if self.mode == "pages":
-            self.index = min(len(self.pages) - 1, self.index + 1)
-        self.mode = "pages"
-        await self.show(interaction)
-
-    @discord.ui.button(label="Game info", emoji="🎮", style=discord.ButtonStyle.secondary)
-    async def info(self, interaction: discord.Interaction, _):
-        self.mode = "pages" if self.mode == "info" else "info"
-        await self.show(interaction)
-
-    @discord.ui.button(label="Sources", emoji="📜", style=discord.ButtonStyle.secondary)
-    async def src(self, interaction: discord.Interaction, _):
-        self.mode = "pages" if self.mode == "sources" else "sources"
-        await self.show(interaction)
 
     async def on_timeout(self):
         if self.message:
@@ -345,6 +371,8 @@ ANSWER_PROMPT = """You answer a video game question for a Discord server. Use ON
 Cite sources inline like [1]. Be concrete: give the button inputs, codes, steps or locations the sources give.
 Cheat device codes (Game Genie, Action Replay, GameShark, raw RAM codes) ARE cheat codes: when the question asks for a cheat
 and such codes are in the sources, give them with the device and the game region they are for.
+Prefer the code whose description matches the question best, and the USA/World version unless another region is named.
+Never claim a code does more than its description says.
 If the sources don't answer it, say so plainly in one line. No more than 220 words. Plain text, short paragraphs or a short list.
 Answer in the language of the question."""
 
@@ -382,6 +410,8 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
             cheats = await bible("cheats", {"id": game["id"], "query": q.get("topic", "")})
         except Exception:
             pass
+    if cheats.get("sets"):
+        cheats["sets"].sort(key=lambda cs: -set_score(cs, question + " " + q.get("topic", "")))
     guides = results[1] if isinstance(results[1], dict) else {}
     for r in results:
         if isinstance(r, Exception):
@@ -437,12 +467,10 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
 
     pager.pages[0] = answer_page(info, answer)
     wp = web_page(info, web_results)
-    if wp:
-        pager.pages.append(wp)
-    pager.sources = sources_page(info, refs, web_results)
+    pager.tabs["sources"] = sources_pages(info, refs) + ([wp] if wp else [])
     pager.working = False
-    pager.mode = "pages"
-    pager.index = 0  # always open on the answer
+    pager.tab = "answer"
+    pager.pos["answer"] = 0  # always open on the answer
     await pager.refresh()
     try:
         await status.delete()
