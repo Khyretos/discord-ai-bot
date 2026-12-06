@@ -101,9 +101,14 @@ async def understand(question: str, chat: Callable[..., Awaitable[dict]]) -> Dic
     return {"game": question, "platform": "", "topic": question, "wants_cheats": True, "wants_images": False}
 
 
-def pick_game(games: List[dict], platform: str) -> Optional[dict]:
+def pick_game(games: List[dict], platform: str, question: str = "") -> Optional[dict]:
     if not games:
         return None
+    years = {int(y) for y in re.findall(r"\b(19[7-9]\d|20[0-4]\d)\b", question)}
+    if years:
+        for g in games:
+            if g.get("year") in years:
+                return g
     if platform:
         p = platform.lower()
         for g in games:
@@ -274,7 +279,7 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
 
     q = await understand(question, chat)
     found = await bible("search_game", {"query": q["game"]})
-    game = pick_game(found.get("games") or [], q.get("platform", ""))
+    game = pick_game(found.get("games") or [], q.get("platform", ""), question)
     if not game:
         await step(f"I couldn't find a game called **{q['game']}** in IGDB. Try the exact title.")
         return
