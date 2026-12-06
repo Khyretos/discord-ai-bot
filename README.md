@@ -1,58 +1,54 @@
-# OpenWebUI-Discordbot
+# Loquendo AI (discord-ai-bot)
 
-A Discord bot that interfaces with an OpenWebUI instance to provide AI-powered responses in your Discord server.
+"OpenWebUI inside Discord": chat, character roleplay, web search with sources and document summaries for the Kreative Kompas server, running on Kees's local models (OpenAI-compatible API, OVMS "Coder" by default).
 
-## Prerequisites
+The plan and channel spec are in [docs/ai-chat-plan.md](docs/ai-chat-plan.md).
 
-- Docker (for containerized deployment)
-- Python 3.8 or higher+ (for local development)
-- A Discord Bot Token ([How to create a Discord Bot Token](https://www.writebots.com/discord-bot-token/))
-- Access to an OpenWebUI instance
+## Features
 
-## Installation
+| Feature | Where | Flag (default) |
+|---|---|---|
+| Chat: each message opens a thread, the thread is the conversation | `AI_CHAT_CHANNEL_ID` text channel | `FEATURE_CHAT=true` |
+| Web search with numbered sources (SearXNG or DuckDuckGo); follow-ups keep the topic | forum post tagged `search` | `FEATURE_SEARCH=true` + `SEARCH_PROVIDER` |
+| Documents (PDF, DOCX, TXT, MD up to 10 MB) and images to a summary, then questions in the post | forum post tagged `docs` | `FEATURE_DOCS=true`, `FEATURE_VISION=true` |
+| Roleplay with PNG character cards; also `conversation` and `question` posts | forum post tagged `role-play` (`FORUM_CHANNEL_ID`) | `FEATURE_ROLEPLAY=true` |
+| Image generation (A1111 API, forum tag `image`) | forum | `FEATURE_IMAGE=false` |
+| TTS | | `FEATURE_TTS=false` |
+| RAG memory, reranker, classifier, emotion and action detectors | needs `WITH_ML=1` image | all `false` |
+| Narrator and self-review (extra model calls per reply) | roleplay | `false` |
 
-##### Running locally
+Limits: one reply in flight per user, `USER_RATE_LIMIT_PER_MIN=5`, `LLM_MAX_CONCURRENT=2` for the whole bot, history trimmed to `LLM_MAX_INPUT_TOKENS=32000`. `AI_ALLOWED_ROLE_IDS` (comma-separated) limits who can use it. Thinking is turned off for Qwen-style models (`LLM_DISABLE_THINKING=true`).
 
-1. Clone the repository
-2. Copy `.env.sample` to `.env` and configure your environment variables:
+## Discord application
 
-```env
-DISCORD_TOKEN=your_discord_bot_token
-OPENWEBUI_API_KEY=your_openwebui_api_key
-OPENWEBUI_API_BASE=http://your_openwebui_instance:port/api
-MODEL_NAME=your_model_name
-```
+The bot needs its own application (never share a token with another bot, slash commands clash).
 
-3. Build and run the bot using the following commands:
+1. Developer Portal, Bot tab: Public Bot off, **Message Content Intent on**.
+2. Invite with scopes `bot applications.commands` and permissions `326417632320` (view, send, send in threads, create public threads, manage threads, embed links, attach files, read history, add reactions). No Administrator.
+3. Give the bot role **Manage Webhooks** on the AI threads forum only (characters post with their own name and avatar).
 
-```sh
-# Install dependencies
-pip install --no-cache-dir discord.py python-dotenv requests asyncio
-
-# Run the bot
-python bot.py
-```
-
-##### Running via Docker
-
-1. Clone the repository
-2. Copy `.env.sample` to `.env` and configure your environment variables as described above.
-3. Build and run the bot using Docker Compose:
+## Run with Docker (kireserver)
 
 ```sh
-docker-compose up --build
+mkdir -p ~/Docker/Bots/discord-ai-bot/data && cd ~/Docker/Bots/discord-ai-bot
+sudo chown 10001:10001 data
+# repo in ./src, compose from src/docker-compose.example.yml, secrets in .env (chmod 600)
+nice -n 19 docker compose up -d --build
+docker compose logs -f discord-ai-bot
 ```
 
-##### Docker Compose Example (`docker-compose.yml`)
+The container runs as uid 10001 with a read-only root, no capabilities, no host ports, 1 CPU and 1 GB. Data (SQLite, document texts) lives in `./data`. Logs go to stdout. The healthcheck follows a heartbeat the bot writes while it is connected.
 
-```yaml
-version: "3"
+Build the optional ML extras with `--build-arg WITH_ML=1` and raise `mem_limit` to 4g.
 
-services:
-  discord-ai-bot:
-    container_name: discord-ai-bot
-    restart: unless-stopped
-    build: .
-    env_file:
-      - .env
+## Run locally
+
+```sh
+python -m venv .venv && .venv/bin/pip install -r requirements.txt
+cp .env.example scripts/.env   # fill in DISCORD_TOKEN, OPENAI_API_KEY, OPENAI_API_BASE, OPENAI_MODEL
+cd scripts && ../.venv/bin/python bot.py
 ```
+
+## Live test
+
+`tests/e2e_live.py` drives the real handlers against the real model and search with fake Discord objects (nothing is posted). Run it inside the image; see the file header. `tests/last-e2e-run.log` holds the last run.

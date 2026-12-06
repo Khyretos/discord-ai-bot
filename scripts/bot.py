@@ -20,7 +20,6 @@ import tiktoken
 
 # Local modules
 from character_parser import build_roleplay_system_prompt, extract_character_card
-from classifier import ResponseClassifier
 from conversation_store import ConversationStore
 from discord import app_commands
 from discord.ext import commands
@@ -29,9 +28,24 @@ from image_gen import StableDiffusionClient
 from model_styles import apply_style_to_messages, format_system_prompt
 from openai_client import OpenAIClient
 from pagination import Pagination
-from rag_engine import RAGEngine
-from reranker import Reranker
 from web_search import WebSearch
+
+# Optional modules that need the ML extras (requirements-ml.txt).
+# They load only when installed; their flags decide whether they are used.
+try:
+    from rag_engine import RAGEngine
+except ImportError:
+    RAGEngine = None
+
+try:
+    from reranker import Reranker
+except ImportError:
+    Reranker = None
+
+try:
+    from classifier import ResponseClassifier
+except ImportError:
+    ResponseClassifier = None
 
 # Optional modules (with fallback)
 try:
@@ -92,12 +106,12 @@ EMOTION_MODEL_PATH = os.getenv("EMOTION_MODEL_PATH", "./models/bert-emotion")
 MEMORY_COLLECTION = os.getenv("MEMORY_COLLECTION", "conversation_memory")
 MEMORY_PERSIST_DIR = os.getenv("MEMORY_PERSIST_DIR", "./databases/memory_db")
 VERBOSE_LOGGING = os.getenv("VERBOSE_LOGGING", "false").lower() == "true"
-ENABLE_NARRATOR = os.getenv("ENABLE_NARRATOR", "true").lower() == "true"
-ENABLE_SELF_REVIEW = os.getenv("ENABLE_SELF_REVIEW", "true").lower() == "true"
-ENABLE_EMBEDDER = os.getenv("ENABLE_EMBEDDER", "true").lower() == "true"
+ENABLE_NARRATOR = os.getenv("ENABLE_NARRATOR", "false").lower() == "true"
+ENABLE_SELF_REVIEW = os.getenv("ENABLE_SELF_REVIEW", "false").lower() == "true"
+ENABLE_EMBEDDER = os.getenv("ENABLE_EMBEDDER", "false").lower() == "true"
 ENABLE_RERANKER = os.getenv("ENABLE_RERANKER", "false").lower() == "true"
 ENABLE_DIALOGUE_SPLIT = os.getenv("ENABLE_DIALOGUE_SPLIT", "true").lower() == "true"
-ACTION_DETECTOR_ENABLED = os.getenv("ACTION_DETECTOR_ENABLED", "true").lower() == "true"
+ACTION_DETECTOR_ENABLED = os.getenv("ACTION_DETECTOR_ENABLED", "false").lower() == "true"
 ACTION_DETECTOR_MODEL_PATH = os.getenv(
     "ACTION_DETECTOR_MODEL_PATH", "./models/actionbert"
 )
@@ -110,6 +124,54 @@ CLASSIFIER_API_KEY = os.getenv("CLASSIFIER_API_KEY")
 CLASSIFIER_THRESHOLD = float(os.getenv("CLASSIFIER_THRESHOLD", "0.8"))
 
 
+def env_flag(name: str, default: bool) -> bool:
+    return os.getenv(name, "true" if default else "false").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def env_id(name: str) -> Optional[int]:
+    value = os.getenv(name, "").strip()
+    return int(value) if value.isdigit() else None
+
+
+# Feature switches. Only features with a working backend default to on.
+FEATURE_CHAT = env_flag("FEATURE_CHAT", True)
+FEATURE_ROLEPLAY = env_flag("FEATURE_ROLEPLAY", True)
+FEATURE_SEARCH = env_flag("FEATURE_SEARCH", True)
+FEATURE_DOCS = env_flag("FEATURE_DOCS", True)
+FEATURE_IMAGE = env_flag("FEATURE_IMAGE", False)
+FEATURE_TTS = env_flag("FEATURE_TTS", False)
+ENABLE_EMOTION = env_flag("ENABLE_EMOTION", False)
+
+# General chat text channel (each message opens a thread). Search, docs
+# and roleplay are tags in the AI threads forum (FORUM_CHANNEL_ID).
+AI_CHAT_CHANNEL_ID = env_id("AI_CHAT_CHANNEL_ID")
+
+# Model limits. The OVMS guard refuses requests above ~98k tokens.
+LLM_MAX_INPUT_TOKENS = int(os.getenv("LLM_MAX_INPUT_TOKENS", "32000"))
+LLM_DISABLE_THINKING = env_flag("LLM_DISABLE_THINKING", True)
+LLM_MAX_CONCURRENT = int(os.getenv("LLM_MAX_CONCURRENT", "2"))
+
+# Abuse limits
+USER_RATE_LIMIT_PER_MIN = int(os.getenv("USER_RATE_LIMIT_PER_MIN", "5"))
+AI_ALLOWED_ROLE_IDS = {
+    int(x) for x in os.getenv("AI_ALLOWED_ROLE_IDS", "").split(",") if x.strip().isdigit()
+}
+
+# Documents
+DOC_MAX_BYTES = int(os.getenv("DOC_MAX_BYTES", str(10 * 1024 * 1024)))
+DOC_MAX_CHARS = int(os.getenv("DOC_MAX_CHARS", "80000"))
+DOCS_DIR = os.getenv("DOCS_DIR", "./databases/docs")
+
+# Logging to a file is off in the container (read-only root, logs go to stdout)
+LOG_TO_FILE = env_flag("LOG_TO_FILE", True)
+HEARTBEAT_FILE = os.getenv("HEARTBEAT_FILE", "")
+
+
 # Convert relative paths to absolute based on script directory
 def make_abs(path):
     if not os.path.isabs(path):
@@ -120,6 +182,7 @@ def make_abs(path):
 CONVERSATION_DB_PATH = make_abs(CONVERSATION_DB_PATH)
 CHROMA_PERSIST_DIR = make_abs(CHROMA_PERSIST_DIR)
 MEMORY_PERSIST_DIR = make_abs(MEMORY_PERSIST_DIR)
+DOCS_DIR = make_abs(DOCS_DIR)
 EMOTION_MODEL_PATH = make_abs(EMOTION_MODEL_PATH)
 ACTION_DETECTOR_MODEL_PATH = make_abs(ACTION_DETECTOR_MODEL_PATH)
 
@@ -127,6 +190,7 @@ ACTION_DETECTOR_MODEL_PATH = make_abs(ACTION_DETECTOR_MODEL_PATH)
 os.makedirs(os.path.dirname(CONVERSATION_DB_PATH), exist_ok=True)
 os.makedirs(CHROMA_PERSIST_DIR, exist_ok=True)
 os.makedirs(MEMORY_PERSIST_DIR, exist_ok=True)
+os.makedirs(DOCS_DIR, exist_ok=True)
 
 # ==================== Logging Configuration ====================
 log_format = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
@@ -139,14 +203,16 @@ try:
 except ImportError:
     HAS_COLORLOG = False
 
-file_handler = RotatingFileHandler(
-    os.path.join(SCRIPT_DIR, "bot.log"),
-    maxBytes=10 * 1024 * 1024,
-    backupCount=5,
-    encoding="utf-8",
-)
-file_handler.setFormatter(logging.Formatter(log_format, date_format))
-file_handler.setLevel(logging.DEBUG)
+file_handler = None
+if LOG_TO_FILE:
+    file_handler = RotatingFileHandler(
+        os.path.join(SCRIPT_DIR, "bot.log"),
+        maxBytes=10 * 1024 * 1024,
+        backupCount=5,
+        encoding="utf-8",
+    )
+    file_handler.setFormatter(logging.Formatter(log_format, date_format))
+    file_handler.setLevel(logging.DEBUG)
 
 if HAS_COLORLOG:
     console_format = colorlog.ColoredFormatter(
@@ -170,7 +236,8 @@ console_handler.setLevel(logging.DEBUG if VERBOSE_LOGGING else logging.INFO)
 root_logger = logging.getLogger()
 root_logger.setLevel(logging.DEBUG)
 root_logger.addHandler(console_handler)
-root_logger.addHandler(file_handler)
+if file_handler:
+    root_logger.addHandler(file_handler)
 
 logging.getLogger("discord").setLevel(logging.WARNING)
 logging.getLogger("discord.gateway").setLevel(logging.WARNING)
@@ -210,6 +277,10 @@ thread_webhooks: Dict[int, discord.Webhook] = {}
 
 # Simple message deduplication
 processed_messages: Set[int] = set()
+
+_bot_initialised = False
+_user_requests: Dict[int, List[float]] = {}
+_user_busy: Set[int] = set()
 
 # ==================== Helper Functions ====================
 
@@ -520,14 +591,76 @@ async def generate_with_retry(
     return f"*{model if model else 'The character'} seems lost in thought.*"
 
 
+_TOKENIZER = None
+_llm_semaphore: Optional[asyncio.Semaphore] = None
+
+
+def count_tokens(text: str) -> int:
+    global _TOKENIZER
+    if _TOKENIZER is None:
+        _TOKENIZER = tiktoken.get_encoding("cl100k_base")
+    return len(_TOKENIZER.encode(text or ""))
+
+
+IMAGE_TOKEN_ESTIMATE = 1500
+
+
+def content_tokens(content) -> int:
+    """Tokens of a message content: plain text, or OpenAI-style parts where
+    each image counts as a fixed estimate instead of its base64 length."""
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                total += count_tokens(part.get("text", ""))
+            else:
+                total += IMAGE_TOKEN_ESTIMATE
+        return total
+    return count_tokens(str(content or ""))
+
+
+def fit_messages(messages: List[dict], budget: int) -> List[dict]:
+    """Keep only role/content/name, then drop the oldest non-system messages
+    until the request fits the token budget. The last message always stays."""
+    clean = [
+        {k: v for k, v in m.items() if k in ("role", "content", "name")}
+        for m in messages
+    ]
+    system = [m for m in clean if m.get("role") == "system"]
+    rest = [m for m in clean if m.get("role") != "system"]
+    used = sum(content_tokens(m.get("content")) + 4 for m in system)
+    kept: List[dict] = []
+    for m in reversed(rest):
+        cost = content_tokens(m.get("content")) + 4
+        if kept and used + cost > budget:
+            break
+        kept.append(m)
+        used += cost
+    if len(kept) < len(rest):
+        logger.info(f"Trimmed {len(rest) - len(kept)} old messages to fit {budget} tokens")
+    # Chat templates such as Qwen's accept a single system message, first.
+    if len(system) > 1:
+        merged = "\n\n".join(
+            str(m.get("content", "")) for m in system if m.get("content")
+        )
+        system = [{"role": "system", "content": merged}]
+    return system + list(reversed(kept))
+
+
 async def chat_completion(messages: List[dict], **kwargs) -> dict:
+    global _llm_semaphore
     if not openai_client:
         raise Exception("OpenAI client not initialised")
+    if _llm_semaphore is None:
+        _llm_semaphore = asyncio.Semaphore(max(1, LLM_MAX_CONCURRENT))
+    max_out = int(kwargs.get("max_tokens") or 500)
+    messages = fit_messages(messages, max(1024, LLM_MAX_INPUT_TOKENS - max_out))
     logger.debug(
         f"Calling chat_completion with {len(messages)} messages, kwargs={kwargs}"
     )
     try:
-        response = await openai_client.chat_completion(messages, **kwargs)
+        async with _llm_semaphore:
+            response = await openai_client.chat_completion(messages, **kwargs)
         logger.debug("chat_completion succeeded")
         return response
     except Exception as e:
@@ -1293,13 +1426,10 @@ async def handle_question_thread(thread: discord.Thread, starter: discord.Messag
         for att in starter.attachments:
             if any(
                 att.filename.lower().endswith(ext)
-                for ext in [".txt", ".pdf", ".docx", ".doc"]
+                for ext in DOC_EXTENSIONS
             ):
-                loop = asyncio.get_event_loop()
                 try:
-                    text = await loop.run_in_executor(
-                        None, extract_text_from_attachment, att
-                    )
+                    text = await extract_text_from_attachment(att)
                 except Exception as e:
                     logger.error(f"Failed to extract text from {att.filename}: {e}")
                     continue
@@ -2082,6 +2212,10 @@ async def load_forum_threads():
     for thread in active_threads:
         active_thread_ids.add(thread.id)
         tag_names = [tag.name.lower() for tag in thread.applied_tags]
+        if "search" in tag_names or "docs" in tag_names:
+            # history lives in the conversation store; nothing to rebuild
+            thread_types[thread.id] = "search" if "search" in tag_names else "docs"
+            continue
         if "image" in tag_names:
             thread_types[thread.id] = "image"
             tag = "image"
@@ -2161,38 +2295,72 @@ def load_prompts():
 
 
 # ==================== Document Helpers ====================
-import tempfile
-
 import docx
-import PyPDF2
-import requests
+from pypdf import PdfReader
+
+DOC_EXTENSIONS = (".txt", ".md", ".pdf", ".docx")
 
 
-def extract_text_from_attachment(attachment: discord.Attachment) -> str:
-    """Download and extract text from a file attachment (PDF, DOCX, TXT)."""
-    response = requests.get(attachment.url)
-    suffix = os.path.splitext(attachment.filename)[1]
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(response.content)
-        tmp_path = tmp.name
-    try:
-        if suffix.lower() == ".txt":
-            with open(tmp_path, "r", encoding="utf-8") as f:
-                return f.read()
-        elif suffix.lower() == ".pdf":
-            text = ""
-            with open(tmp_path, "rb") as f:
-                reader = PyPDF2.PdfReader(f)
-                for page in reader.pages:
-                    text += page.extract_text()
-            return text
-        elif suffix.lower() in [".docx", ".doc"]:
-            doc = docx.Document(tmp_path)
-            return "\n".join([para.text for para in doc.paragraphs])
-        else:
-            return ""
-    finally:
-        os.unlink(tmp_path)
+def _extract_text_from_bytes(filename: str, data: bytes) -> str:
+    suffix = os.path.splitext(filename)[1].lower()
+    if suffix in (".txt", ".md"):
+        return data.decode("utf-8", errors="replace")
+    if suffix == ".pdf":
+        reader = PdfReader(BytesIO(data))
+        return "\n".join((page.extract_text() or "") for page in reader.pages)
+    if suffix == ".docx":
+        document = docx.Document(BytesIO(data))
+        return "\n".join(para.text for para in document.paragraphs)
+    return ""
+
+
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+IMAGE_MAX_BYTES = int(os.getenv("IMAGE_MAX_BYTES", str(8 * 1024 * 1024)))
+IMAGE_MAX_SIDE = int(os.getenv("IMAGE_MAX_SIDE", "1280"))
+FEATURE_VISION = env_flag("FEATURE_VISION", True)
+
+
+def _image_to_data_url(data: bytes) -> str:
+    from PIL import Image
+
+    img = Image.open(BytesIO(data))
+    img = img.convert("RGB")
+    img.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
+    out = BytesIO()
+    img.save(out, format="JPEG", quality=88)
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+async def image_parts_from_message(message) -> List[dict]:
+    """OpenAI-style image parts for the image attachments of a message
+    (the local model reads images). Empty when vision is off."""
+    if not FEATURE_VISION:
+        return []
+    parts = []
+    for att in message.attachments:
+        if not att.filename.lower().endswith(IMAGE_EXTENSIONS):
+            continue
+        if att.size and att.size > IMAGE_MAX_BYTES:
+            continue
+        data = await att.read()
+        loop = asyncio.get_running_loop()
+        url = await loop.run_in_executor(None, _image_to_data_url, data)
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts[:4]
+
+
+async def extract_text_from_attachment(attachment: discord.Attachment) -> str:
+    """Read a PDF, DOCX, TXT or MD attachment and return its text.
+    Files above DOC_MAX_BYTES are refused; parsing runs off the event loop."""
+    if attachment.size and attachment.size > DOC_MAX_BYTES:
+        raise ValueError(
+            f"{attachment.filename} is larger than {DOC_MAX_BYTES // (1024 * 1024)} MB"
+        )
+    data = await attachment.read()
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None, _extract_text_from_bytes, attachment.filename, data
+    )
 
 
 async def summarize_documents(file_infos: List[Dict]) -> str:
@@ -2218,6 +2386,349 @@ async def summarize_documents(file_infos: List[Dict]) -> str:
         return "Unable to summarize documents."
 
 
+# ==================== AI CHAT text channels ====================
+# ai-chat, ai-search and ai-docs are plain text channels: each top-level
+# message opens a thread, and the thread holds that conversation.
+
+CHANNEL_MODES = {}  # channel id -> "chat" (search and docs are forum tags)
+
+
+def build_channel_modes():
+    CHANNEL_MODES.clear()
+    if FEATURE_CHAT and AI_CHAT_CHANNEL_ID:
+        CHANNEL_MODES[AI_CHAT_CHANNEL_ID] = "chat"
+
+
+def log_feature_flags():
+    build_channel_modes()
+    logger.info(
+        "Features: chat=%s roleplay=%s search=%s docs=%s image=%s tts=%s "
+        "embedder=%s emotion=%s narrator=%s self_review=%s",
+        FEATURE_CHAT, FEATURE_ROLEPLAY, FEATURE_SEARCH, FEATURE_DOCS,
+        FEATURE_IMAGE, FEATURE_TTS, ENABLE_EMBEDDER, ENABLE_EMOTION,
+        ENABLE_NARRATOR, ENABLE_SELF_REVIEW,
+    )
+    logger.info(f"AI channels: {CHANNEL_MODES or 'none configured'}")
+
+
+async def heartbeat_loop():
+    """Touch HEARTBEAT_FILE while the gateway is connected (container healthcheck)."""
+    while True:
+        try:
+            if bot.is_ready() and not bot.is_closed():
+                with open(HEARTBEAT_FILE, "w") as f:
+                    f.write(str(int(datetime.now().timestamp())))
+        except OSError as e:
+            logger.warning(f"Heartbeat write failed: {e}")
+        await asyncio.sleep(30)
+
+
+def user_allowed(member) -> bool:
+    if not AI_ALLOWED_ROLE_IDS:
+        return True
+    roles = getattr(member, "roles", []) or []
+    return any(r.id in AI_ALLOWED_ROLE_IDS for r in roles)
+
+
+def rate_limited(user_id: int) -> bool:
+    now = datetime.now().timestamp()
+    recent = [t for t in _user_requests.get(user_id, []) if now - t < 60]
+    if len(recent) >= USER_RATE_LIMIT_PER_MIN:
+        _user_requests[user_id] = recent
+        return True
+    recent.append(now)
+    _user_requests[user_id] = recent
+    return False
+
+
+def thread_title(prefix: str, text: str) -> str:
+    words = re.sub(r"\s+", " ", text or "").strip()
+    title = f"{prefix} {words[:80]}".strip() if words else prefix
+    return title[:100]
+
+
+def doc_path(thread_id: int) -> str:
+    return os.path.join(DOCS_DIR, f"{int(thread_id)}.txt")
+
+
+async def send_long(channel, text: str):
+    for chunk in split_string_into_chunks(text or "(no answer)", 2000):
+        await channel.send(chunk)
+
+
+async def run_forum_mode(thread, message, mode: str, is_starter: bool):
+    """search / docs posts in the AI threads forum: each post is its own
+    investigation, with its own history. Same limits as the text channels."""
+    thread_types[thread.id] = mode
+    if not user_allowed(message.author):
+        return
+    if message.author.id in _user_busy:
+        await message.add_reaction("⏳")
+        return
+    if rate_limited(message.author.id):
+        await thread.send("Slow down a little, try again in a minute.")
+        return
+    _user_busy.add(message.author.id)
+    try:
+        if mode == "docs":
+            await handle_docs_message(message, thread, is_starter)
+        else:
+            await answer_in_ai_thread(message, thread, "search")
+    except Exception as e:
+        logger.error(f"Forum {mode} handler failed: {e}", exc_info=True)
+        await thread.send("Something went wrong while answering. Try again in a moment.")
+    finally:
+        _user_busy.discard(message.author.id)
+
+
+async def route_ai_channel_message(message: discord.Message) -> bool:
+    """Handle messages in the AI CHAT text channels and their threads.
+    Returns True when the message belonged to one of them."""
+    if not CHANNEL_MODES:
+        return False
+    if message.type not in (discord.MessageType.default, discord.MessageType.reply):
+        return False
+    channel = message.channel
+    if isinstance(channel, discord.Thread):
+        mode = CHANNEL_MODES.get(channel.parent_id)
+        is_starter = False
+    else:
+        mode = CHANNEL_MODES.get(channel.id)
+        is_starter = True
+    if not mode:
+        return False
+
+    if not user_allowed(message.author):
+        return True
+    if message.author.id in _user_busy:
+        await message.add_reaction("⏳")
+        return True
+    if rate_limited(message.author.id):
+        await message.reply(
+            "Slow down a little, try again in a minute.",
+            mention_author=False,
+            delete_after=15,
+        )
+        return True
+
+    _user_busy.add(message.author.id)
+    thread = channel
+    try:
+        if is_starter:
+            name_src = message.content or (
+                message.attachments[0].filename if message.attachments else ""
+            )
+            thread = await message.create_thread(
+                name=thread_title("💬", name_src), auto_archive_duration=1440
+            )
+        await answer_in_ai_thread(message, thread, mode)
+    except Exception as e:
+        logger.error(f"AI channel handler failed ({mode}): {e}", exc_info=True)
+        try:
+            await thread.send(
+                "Something went wrong while answering. Try again in a moment."
+            )
+        except Exception:
+            pass
+    finally:
+        _user_busy.discard(message.author.id)
+    return True
+
+
+async def answer_in_ai_thread(
+    message: discord.Message, thread: discord.Thread, mode: str, extra_system: str = ""
+):
+    prompt = (message.content or "").strip()
+    images = await image_parts_from_message(message)
+    if not prompt and not images:
+        return
+    if not prompt:
+        prompt = "Describe this image."
+    today = datetime.now().strftime("%Y-%m-%d")
+    system = (
+        f"Today's date is {today}. You are Loquendo, a friendly assistant in a "
+        f"Discord server. Always answer in the language of the user's last message. "
+        f"Use Discord markdown and keep answers focused."
+    )
+    search_results = []
+    history = conv_store.get_recent_messages(thread.id, limit=40) or []
+    if mode == "search" and web_search:
+        query = prompt
+        if history:
+            # follow-ups ("and when is the next one?") need the earlier topic
+            try:
+                recent = "\n".join(
+                    f"{m['role']}: {str(m['content'])[:300]}" for m in history[-4:]
+                )
+                rq = await chat_completion(
+                    [
+                        {
+                            "role": "system",
+                            "content": "Rewrite the user's last message as one short, "
+                            "standalone web search query, using the conversation for "
+                            "context. Reply with the query only.",
+                        },
+                        {
+                            "role": "user",
+                            "content": f"Conversation:\n{recent}\n\nLast message: {prompt}",
+                        },
+                    ],
+                    temperature=0.0,
+                    max_tokens=40,
+                )
+                query = (rq["choices"][0]["message"]["content"] or prompt).strip().strip('"')[:200]
+                logger.info(f"Search query rewritten: {query!r}")
+            except Exception as e:
+                logger.warning(f"Query rewrite failed, using the message: {e}")
+        try:
+            search_results = await web_search.search(query, num_results=6)
+        except Exception as e:
+            logger.warning(f"Web search failed: {e}")
+        if search_results:
+            numbered = "\n".join(
+                f"[{i}] {r.get('title', '')}: {r.get('snippet', '')} ({r.get('link', '')})"
+                for i, r in enumerate(search_results, 1)
+            )
+            system += (
+                "\n\nAnswer using these web search results. Cite them inline as "
+                "[1], [2] and so on. If they don't answer the question, say so.\n\n"
+                + numbered
+            )
+        else:
+            system += "\n\nWeb search returned nothing; answer from your own knowledge and say so."
+    if extra_system:
+        system += "\n\n" + extra_system
+
+    user_content = (
+        [{"type": "text", "text": prompt}] + images if images else prompt
+    )
+    messages = [{"role": "system", "content": system}] + history + [
+        {"role": "user", "content": user_content}
+    ]
+    async with thread.typing():
+        response = await chat_completion(messages, temperature=0.7, max_tokens=1500)
+    reply = response["choices"][0]["message"]["content"] or ""
+    reply = reply.split("</think>")[-1]  # drop any leftover reasoning block
+    stored_prompt = prompt + (f" [{len(images)} image(s) attached]" if images else "")
+    conv_store.add_message(
+        thread.id, "user", stored_prompt, tokens=count_tokens(stored_prompt)
+    )
+    conv_store.add_message(thread.id, "assistant", reply, tokens=count_tokens(reply))
+    await send_long(thread, reply.strip())
+    if search_results:
+        for embed in build_sources_embeds(search_results, []):
+            await thread.send(embed=embed)
+
+
+async def handle_docs_message(
+    message: discord.Message, thread: discord.Thread, is_starter: bool
+):
+    docs = [
+        a for a in message.attachments if a.filename.lower().endswith(DOC_EXTENSIONS)
+    ]
+    images = await image_parts_from_message(message)
+    if images and not docs:
+        ask = (message.content or "").strip()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You read images for the user. First write out all text you can "
+                    "see in the image exactly (if any), then describe what the image "
+                    "shows as bullet points. If the user asked something, answer it "
+                    "last. Write in the language of the user's message if there is "
+                    "one, otherwise the language of the text in the image."
+                ),
+            },
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": ask or "Read this image."}]
+                + images,
+            },
+        ]
+        async with thread.typing():
+            response = await chat_completion(messages, temperature=0.2, max_tokens=1500)
+        reading = (response["choices"][0]["message"]["content"] or "").strip()
+        reading = reading.split("</think>")[-1].strip()
+        # keep the reading so follow-up questions in the thread can use it
+        with open(doc_path(thread.id), "a", encoding="utf-8") as f:
+            f.write("\n\n=== image reading ===\n" + reading)
+        conv_store.add_message(thread.id, "assistant", reading, tokens=count_tokens(reading))
+        await send_long(thread, reading)
+        if is_starter:
+            await thread.send("Ask me anything about it in this thread.")
+        return
+    if docs:
+        texts = []
+        for att in docs[:5]:
+            try:
+                text = await extract_text_from_attachment(att)
+            except Exception as e:
+                await thread.send(f"Could not read **{att.filename}**: {e}")
+                continue
+            if text.strip():
+                texts.append(f"=== {att.filename} ===\n{text}")
+            else:
+                await thread.send(
+                    f"**{att.filename}** has no text I can read (scanned PDF?)."
+                )
+        if not texts:
+            return
+        combined = "\n\n".join(texts)
+        truncated = len(combined) > DOC_MAX_CHARS
+        combined = combined[:DOC_MAX_CHARS]
+        existing = ""
+        if os.path.exists(doc_path(thread.id)):
+            with open(doc_path(thread.id), encoding="utf-8") as f:
+                existing = f.read()
+        with open(doc_path(thread.id), "w", encoding="utf-8") as f:
+            f.write((existing + "\n\n" + combined).strip()[-DOC_MAX_CHARS:])
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "Summarize the documents below as clear bullet points: first one "
+                    "line saying what the document is, then the key points, then any "
+                    "numbers, dates or action items. Write in the language of the "
+                    "user's message if there is one, otherwise the document's language."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (message.content or "Summarize this.") + "\n\n" + combined,
+            },
+        ]
+        async with thread.typing():
+            response = await chat_completion(messages, temperature=0.3, max_tokens=1500)
+        summary = (response["choices"][0]["message"]["content"] or "").strip()
+        if truncated:
+            summary += "\n\n*The document was long; I read the first part only.*"
+        conv_store.add_message(
+            thread.id, "assistant", summary, tokens=count_tokens(summary)
+        )
+        await send_long(thread, summary)
+        if is_starter:
+            await thread.send("Ask me anything about the document in this thread.")
+        return
+
+    if is_starter:
+        await thread.send(
+            "Drop a PDF, DOCX, TXT or MD file, or an image, and I'll summarize it."
+        )
+        return
+    doc_text = ""
+    if os.path.exists(doc_path(thread.id)):
+        with open(doc_path(thread.id), encoding="utf-8") as f:
+            doc_text = f.read()
+    extra = (
+        "Answer questions about this document. Quote it when useful and say when "
+        "the answer is not in it.\n\n" + doc_text
+        if doc_text
+        else ""
+    )
+    await answer_in_ai_thread(message, thread, "chat", extra_system=extra)
+
+
 # ==================== Discord Events ====================
 
 
@@ -2237,21 +2748,35 @@ async def on_ready():
         classifier
     logger.info(f"Logged in as {bot.user}")
 
-    openai_client = OpenAIClient(
-        OPENAI_API_BASE, OPENAI_API_KEY, OPENAI_MODEL, timeout=120
-    )
+    global _bot_initialised
+    if _bot_initialised:
+        # on_ready fires again after reconnects; set things up only once
+        logger.info("Reconnected; clients already initialised")
+        return
+    _bot_initialised = True
+    log_feature_flags()
 
-    if SD_API_BASE:
+    openai_client = OpenAIClient(
+        OPENAI_API_BASE,
+        OPENAI_API_KEY,
+        OPENAI_MODEL,
+        timeout=120,
+        disable_thinking=LLM_DISABLE_THINKING,
+    )
+    if HEARTBEAT_FILE:
+        asyncio.create_task(heartbeat_loop())
+
+    if FEATURE_IMAGE and SD_API_BASE:
         sd_client = StableDiffusionClient(SD_API_BASE, SD_API_KEY)
 
     search_provider = os.getenv("SEARCH_PROVIDER")
-    if search_provider:
+    if search_provider and FEATURE_SEARCH:
         search_api_key = os.getenv("SEARCH_API_KEY")
         search_api_base = os.getenv("SEARCH_API_BASE")
         web_search = WebSearch(search_provider, search_api_key, search_api_base)
         logger.info(f"Web search initialised: {search_provider}")
 
-    if ENABLE_RERANKER:
+    if ENABLE_RERANKER and Reranker:
         try:
             reranker_provider = os.getenv("RERANKER_PROVIDER", "sentence-transformers")
             reranker_model = os.getenv("RERANKER_MODEL", "BAAI/bge-reranker-v2-m3")
@@ -2271,7 +2796,7 @@ async def on_ready():
         reranker = None
         logger.info("Reranker disabled")
 
-    if CLASSIFIER_ENABLED:
+    if CLASSIFIER_ENABLED and ResponseClassifier:
         try:
             classifier = ResponseClassifier(
                 provider=CLASSIFIER_PROVIDER,
@@ -2287,7 +2812,7 @@ async def on_ready():
         classifier = None
         logger.info("Classifier disabled")
 
-    if TTS_API_BASE and TTSClient:
+    if FEATURE_TTS and TTS_API_BASE and TTSClient:
         tts_client = TTSClient(TTS_API_BASE, TTS_API_KEY, TTS_MODEL)
         logger.info("TTS client initialised")
 
@@ -2342,7 +2867,7 @@ async def on_ready():
         shutil.rmtree(CHROMA_PERSIST_DIR)
         logger.info("ChromaDB data reset")
 
-    if ENABLE_EMBEDDER and CHROMA_PERSIST_DIR:
+    if ENABLE_EMBEDDER and RAGEngine and CHROMA_PERSIST_DIR:
         embedder_config = get_embedder_config()
         if embedder_config:
             rag_engine = RAGEngine(
@@ -2372,7 +2897,7 @@ async def on_ready():
         memory_manager = None
         logger.info("Memory manager disabled")
 
-    if EmotionDetector:
+    if ENABLE_EMOTION and EmotionDetector:
         try:
             emotion_detector = EmotionDetector(model_path=EMOTION_MODEL_PATH)
             logger.info("Emotion detector initialised")
@@ -2435,7 +2960,20 @@ async def on_thread_create(thread: discord.Thread):
         return
     tag_names = [tag.name.lower() for tag in thread.applied_tags]
     tag = None
-    if "image" in tag_names:
+    if FORUM_CHANNEL_ID and thread.parent_id != FORUM_CHANNEL_ID:
+        return  # threads in other channels are handled in on_message
+    if starter.author.bot:
+        return
+    if "search" in tag_names and FEATURE_SEARCH:
+        await run_forum_mode(thread, starter, "search", is_starter=True)
+        tag = "search"
+    elif "docs" in tag_names and FEATURE_DOCS:
+        await run_forum_mode(thread, starter, "docs", is_starter=True)
+        tag = "docs"
+    elif "image" in tag_names:
+        if not FEATURE_IMAGE:
+            await thread.send("Image generation is off for now.")
+            return
         tag = "image"
         await handle_image_thread(thread, starter)
     elif "conversation" in tag_names:
@@ -2444,7 +2982,7 @@ async def on_thread_create(thread: discord.Thread):
     elif "question" in tag_names:
         tag = "question"
         await handle_question_thread(thread, starter)
-    elif "role-play" in tag_names or "roleplay" in tag_names:
+    elif ("role-play" in tag_names or "roleplay" in tag_names) and FEATURE_ROLEPLAY:
         tag = "roleplay"
         await handle_roleplay_thread(thread, starter)
     else:
@@ -2457,11 +2995,18 @@ async def on_thread_create(thread: discord.Thread):
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
+    if isinstance(message.channel, discord.Thread) and message.id == message.channel.id:
+        return  # a forum post's first message is handled by on_thread_create
+    if await route_ai_channel_message(message):
+        return
     if (
         isinstance(message.channel, discord.Thread)
         and message.channel.id in thread_types
     ):
         ttype = thread_types[message.channel.id]
+        if ttype in ("search", "docs"):
+            await run_forum_mode(message.channel, message, ttype, is_starter=False)
+            return
         if ttype in ("conversation", "roleplay"):
             await process_conversation_message(message)
         elif ttype == "question":

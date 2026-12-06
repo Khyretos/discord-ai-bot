@@ -8,4 +8,13 @@ scripts/__pycache__
 scripts/models/*
 scripts/nltk_data
 scripts/databases/*
-models/*
+models/*.worktrees/
+.env
+scripts/bot.log*
+*.db
+*.card.png
+all_changes.txt
+test.txt
+/Arena_Fights_Hilde.png
+/Calanthe_Australian_Prison.png
+tests/fixtures/card.png
