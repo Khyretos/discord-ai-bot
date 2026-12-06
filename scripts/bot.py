@@ -2771,7 +2771,8 @@ async def answer_in_ai_thread(
             messages[0]["content"] += (
                 "\n\nTOOLS: before answering any factual, technical, programming, "
                 "historical or current question, ALWAYS call a tool first and answer "
-                "from its output: web_search for news, recent or changing things "
+                "from its output: web_search for news, recent or changing things, "
+                "video game details (items, food, recipes, builds) and niche facts "
                 "(your own knowledge stops in 2025); code_search for programming and "
                 "tech; wiki_search for encyclopedic facts. Your memory is often wrong, "
                 "so only skip tools for greetings, small talk, opinions or creative "
@@ -2819,7 +2820,9 @@ async def answer_in_ai_thread(
 ROUTER_PROMPT = (
     "Decide if the user's last message needs a lookup before answering.\n"
     "Tools:\n"
-    "- web: news, recent events, releases, prices, people, anything that changes\n"
+    "- web: news, recent events, releases, prices, people, video games (items, "
+    "recipes, builds, mechanics), products, and any specific or niche fact you "
+    "are not certain of\n"
     "- code: programming, software, commands, APIs, errors\n"
     "- wiki: encyclopedic facts: history, science, geography, biographies, definitions\n"
     "- none: greetings, small talk, opinions, jokes, creative writing, questions "

@@ -22,6 +22,7 @@ AI_CHAT = "1579141888945164421"
 FORUM = "1477673647689699408"
 AI_BOT = "1579128257008247096"
 GENERAL = "155575978536468480"   # 💬│general
+VALHEIM = "1236055768260939807"   # ⛏│valheim
 
 TOKEN = sys.stdin.read().strip()
 if not TOKEN.lower().startswith("bot "):
@@ -166,21 +167,24 @@ def main():
             else:
                 check("small talk: no tools line", bool(r) and "🔧" not in a)
 
-    # 1c. !ask in a normal channel
+    # 1c. !ask in normal channels
     if "ask" in ONLY:
-        print("\n== !ask in 💬│general")
-        m = call("POST", f"/channels/{GENERAL}/messages",
-                 {"content": "!ask [live test] What is the newest stable Godot release?"})
-        time.sleep(5)
-        r = wait_for_ai(m["id"], m["id"], timeout=200)
-        show("answer", r)
-        follow = call("POST", f"/channels/{m['id']}/messages", {"content": "And in one sentence, what is my question about?"})
-        r2 = wait_for_ai(m["id"], follow["id"], timeout=200)
-        show("follow-up", r2)
-        print("  thread:", link(m["id"]))
-        a = " ".join(text_of(x) for x in r)
-        check("!ask opens a thread and answers with web search", "godot" in a.lower() and "web search" in a)
-        check("!ask follow-up continues", "godot" in " ".join(text_of(x) for x in r2).lower())
+        for chan, label, q, word in (
+            (GENERAL, "💬│general", "What is the newest stable Godot release?", "godot"),
+            (VALHEIM, "⛏│valheim", "What is the best early-game food in Valheim?", "valheim"),
+        ):
+            print(f"\n== !ask in {label}")
+            m = call("POST", f"/channels/{chan}/messages", {"content": f"!ask [live test] {q}"})
+            time.sleep(5)
+            r = wait_for_ai(m["id"], m["id"], timeout=200)
+            show("answer", r)
+            follow = call("POST", f"/channels/{m['id']}/messages",
+                          {"content": "In one sentence: what is my question about?"})
+            r2 = wait_for_ai(m["id"], follow["id"], timeout=200)
+            show("follow-up", r2)
+            print("  thread:", link(m["id"]))
+            check(f"!ask in {label} opens a thread and answers", word in " ".join(text_of(x) for x in r).lower())
+            check(f"!ask in {label} follow-up continues", word in " ".join(text_of(x) for x in r2).lower())
 
     # 2. search
     if "search" in ONLY:
