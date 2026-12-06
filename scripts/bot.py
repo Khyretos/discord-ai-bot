@@ -2559,7 +2559,8 @@ async def route_ai_channel_message(message: discord.Message) -> bool:
             thread = await message.create_thread(
                 name=thread_title("💬", name_src), auto_archive_duration=1440
             )
-        await answer_in_ai_thread(message, thread, mode)
+        # tools only in 💬 ai-chat; forum modes keep their own behaviour
+        await answer_in_ai_thread(message, thread, mode, allow_tools=True)
     except Exception as e:
         logger.error(f"AI channel handler failed ({mode}): {e}", exc_info=True)
         try:
@@ -2574,7 +2575,8 @@ async def route_ai_channel_message(message: discord.Message) -> bool:
 
 
 async def answer_in_ai_thread(
-    message: discord.Message, thread: discord.Thread, mode: str, extra_system: str = ""
+    message: discord.Message, thread: discord.Thread, mode: str, extra_system: str = "",
+    allow_tools: bool = False,
 ):
     prompt = (message.content or "").strip()
     images = await image_parts_from_message(message)
@@ -2655,7 +2657,7 @@ async def answer_in_ai_thread(
     tool_web_results: List[dict] = []
     tool_files: List[tuple] = []
     async with thread.typing():
-        if mode == "chat" and chat_tools and chat_tools.schemas:
+        if mode == "chat" and allow_tools and chat_tools and chat_tools.schemas:
             messages[0]["content"] += (
                 "\n\nTOOLS: before answering any factual, technical, programming, "
                 "historical or current question, ALWAYS call a tool first and answer "
