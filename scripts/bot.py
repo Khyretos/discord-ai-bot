@@ -603,6 +603,23 @@ def count_tokens(text: str) -> int:
     return len(_TOKENIZER.encode(text or ""))
 
 
+IMAGE_TOKEN_ESTIMATE = 1500
+
+
+def content_tokens(content) -> int:
+    """Tokens of a message content: plain text, or OpenAI-style parts where
+    each image counts as a fixed estimate instead of its base64 length."""
+    if isinstance(content, list):
+        total = 0
+        for part in content:
+            if isinstance(part, dict) and part.get("type") == "text":
+                total += count_tokens(part.get("text", ""))
+            else:
+                total += IMAGE_TOKEN_ESTIMATE
+        return total
+    return count_tokens(str(content or ""))
+
+
 def fit_messages(messages: List[dict], budget: int) -> List[dict]:
     """Keep only role/content/name, then drop the oldest non-system messages
     until the request fits the token budget. The last message always stays."""
@@ -612,10 +629,10 @@ def fit_messages(messages: List[dict], budget: int) -> List[dict]:
     ]
     system = [m for m in clean if m.get("role") == "system"]
     rest = [m for m in clean if m.get("role") != "system"]
-    used = sum(count_tokens(str(m.get("content", ""))) + 4 for m in system)
+    used = sum(content_tokens(m.get("content")) + 4 for m in system)
     kept: List[dict] = []
     for m in reversed(rest):
-        cost = count_tokens(str(m.get("content", ""))) + 4
+        cost = content_tokens(m.get("content")) + 4
         if kept and used + cost > budget:
             break
         kept.append(m)
@@ -2288,6 +2305,41 @@ def _extract_text_from_bytes(filename: str, data: bytes) -> str:
     return ""
 
 
+IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".webp", ".gif")
+IMAGE_MAX_BYTES = int(os.getenv("IMAGE_MAX_BYTES", str(8 * 1024 * 1024)))
+IMAGE_MAX_SIDE = int(os.getenv("IMAGE_MAX_SIDE", "1280"))
+FEATURE_VISION = env_flag("FEATURE_VISION", True)
+
+
+def _image_to_data_url(data: bytes) -> str:
+    from PIL import Image
+
+    img = Image.open(BytesIO(data))
+    img = img.convert("RGB")
+    img.thumbnail((IMAGE_MAX_SIDE, IMAGE_MAX_SIDE))
+    out = BytesIO()
+    img.save(out, format="JPEG", quality=88)
+    return "data:image/jpeg;base64," + base64.b64encode(out.getvalue()).decode()
+
+
+async def image_parts_from_message(message) -> List[dict]:
+    """OpenAI-style image parts for the image attachments of a message
+    (the local model reads images). Empty when vision is off."""
+    if not FEATURE_VISION:
+        return []
+    parts = []
+    for att in message.attachments:
+        if not att.filename.lower().endswith(IMAGE_EXTENSIONS):
+            continue
+        if att.size and att.size > IMAGE_MAX_BYTES:
+            continue
+        data = await att.read()
+        loop = asyncio.get_running_loop()
+        url = await loop.run_in_executor(None, _image_to_data_url, data)
+        parts.append({"type": "image_url", "image_url": {"url": url}})
+    return parts[:4]
+
+
 async def extract_text_from_attachment(attachment: discord.Attachment) -> str:
     """Read a PDF, DOCX, TXT or MD attachment and return its text.
     Files above DOC_MAX_BYTES are refused; parsing runs off the event loop."""
@@ -2461,8 +2513,11 @@ async def answer_in_ai_thread(
     message: discord.Message, thread: discord.Thread, mode: str, extra_system: str = ""
 ):
     prompt = (message.content or "").strip()
-    if not prompt:
+    images = await image_parts_from_message(message)
+    if not prompt and not images:
         return
+    if not prompt:
+        prompt = "Describe this image."
     today = datetime.now().strftime("%Y-%m-%d")
     system = (
         f"Today's date is {today}. You are Loquendo, a friendly assistant in a "
@@ -2491,14 +2546,20 @@ async def answer_in_ai_thread(
         system += "\n\n" + extra_system
 
     history = conv_store.get_recent_messages(thread.id, limit=40) or []
+    user_content = (
+        [{"type": "text", "text": prompt}] + images if images else prompt
+    )
     messages = [{"role": "system", "content": system}] + history + [
-        {"role": "user", "content": prompt}
+        {"role": "user", "content": user_content}
     ]
     async with thread.typing():
         response = await chat_completion(messages, temperature=0.7, max_tokens=1500)
     reply = response["choices"][0]["message"]["content"] or ""
     reply = reply.split("</think>")[-1]  # drop any leftover reasoning block
-    conv_store.add_message(thread.id, "user", prompt, tokens=count_tokens(prompt))
+    stored_prompt = prompt + (f" [{len(images)} image(s) attached]" if images else "")
+    conv_store.add_message(
+        thread.id, "user", stored_prompt, tokens=count_tokens(stored_prompt)
+    )
     conv_store.add_message(thread.id, "assistant", reply, tokens=count_tokens(reply))
     await send_long(thread, reply.strip())
     if search_results:
@@ -2512,6 +2573,38 @@ async def handle_docs_message(
     docs = [
         a for a in message.attachments if a.filename.lower().endswith(DOC_EXTENSIONS)
     ]
+    images = await image_parts_from_message(message)
+    if images and not docs:
+        ask = (message.content or "").strip()
+        messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You read images for the user. First write out all text you can "
+                    "see in the image exactly (if any), then describe what the image "
+                    "shows as bullet points. If the user asked something, answer it "
+                    "last. Write in the language of the user's message if there is "
+                    "one, otherwise the language of the text in the image."
+                ),
+            },
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": ask or "Read this image."}]
+                + images,
+            },
+        ]
+        async with thread.typing():
+            response = await chat_completion(messages, temperature=0.2, max_tokens=1500)
+        reading = (response["choices"][0]["message"]["content"] or "").strip()
+        reading = reading.split("</think>")[-1].strip()
+        # keep the reading so follow-up questions in the thread can use it
+        with open(doc_path(thread.id), "a", encoding="utf-8") as f:
+            f.write("\n\n=== image reading ===\n" + reading)
+        conv_store.add_message(thread.id, "assistant", reading, tokens=count_tokens(reading))
+        await send_long(thread, reading)
+        if is_starter:
+            await thread.send("Ask me anything about it in this thread.")
+        return
     if docs:
         texts = []
         for att in docs[:5]:
@@ -2566,7 +2659,9 @@ async def handle_docs_message(
         return
 
     if is_starter:
-        await thread.send("Drop a PDF, DOCX, TXT or MD file here and I'll summarize it.")
+        await thread.send(
+            "Drop a PDF, DOCX, TXT or MD file, or an image, and I'll summarize it."
+        )
         return
     doc_text = ""
     if os.path.exists(doc_path(thread.id)):

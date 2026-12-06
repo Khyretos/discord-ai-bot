@@ -1,0 +1,329 @@
+"""End-to-end test of the bot's real handlers against the real backends.
+
+Runs inside the bot image (code in /app) with the live OVMS and SearXNG,
+but with fake Discord objects that record what the bot would send, and a
+throwaway database. Nothing is posted to Discord.
+
+    docker run --rm --env-file .env -e ... -v ./tests:/e2e:ro \
+        --network ... kompas/discord-ai-bot:<tag> python /e2e/e2e_live.py /e2e/fixtures
+"""
+
+import asyncio
+import itertools
+import os
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+
+FIXTURES = sys.argv[1] if len(sys.argv) > 1 else "/e2e/fixtures"
+os.environ.setdefault("CONVERSATION_DB_PATH", tempfile.mkdtemp() + "/conv.db")
+os.environ["DOCS_DIR"] = tempfile.mkdtemp()
+os.environ["AI_CHAT_CHANNEL_ID"] = "9001"
+os.environ["AI_SEARCH_CHANNEL_ID"] = "9002"
+os.environ["AI_DOCS_CHANNEL_ID"] = "9003"
+os.environ["FORUM_CHANNEL_ID"] = "9004"
+os.environ["USER_RATE_LIMIT_PER_MIN"] = "100"
+sys.path.insert(0, "/app")
+
+import discord  # noqa: E402
+
+import bot  # noqa: E402
+from conversation_store import ConversationStore  # noqa: E402
+from openai_client import OpenAIClient  # noqa: E402
+from web_search import WebSearch  # noqa: E402
+
+_ids = itertools.count(1_000_000)
+SENT = []  # (where, text) for every message the bot would post
+
+
+def embed_text(e):
+    if not e:
+        return ""
+    parts = [e.title or "", e.description or ""]
+    parts += [f"{f.name}: {f.value}" for f in e.fields]
+    return " | ".join(p for p in parts if p)
+
+
+class Avatar:
+    url = "https://cdn.example/avatar.png"
+
+
+class User:
+    def __init__(self, name):
+        self.id = next(_ids)
+        self.display_name = name
+        self.name = name
+        self.bot = False
+        self.roles = []
+        self.display_avatar = Avatar()
+        self.mention = f"<@{self.id}>"
+
+
+class Attachment:
+    def __init__(self, path):
+        self.id = next(_ids)
+        self.filename = os.path.basename(path)
+        with open(path, "rb") as f:
+            self._data = f.read()
+        self.size = len(self._data)
+        self.url = f"https://cdn.example/{self.filename}"
+
+    async def read(self):
+        return self._data
+
+
+class Typing:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *a):
+        return False
+
+
+class Sender:
+    label = "?"
+
+    async def send(self, content=None, *, embed=None, embeds=None, files=None, **kw):
+        text = content or ""
+        for e in ([embed] if embed else []) + list(embeds or []):
+            text += ("\n" if text else "") + "[embed] " + embed_text(e)
+        SENT.append((self.label, text))
+        return Message(self, User("bot"), text)
+
+    def typing(self):
+        return Typing()
+
+
+class Webhook:
+    def __init__(self, label):
+        self.label = label
+
+    async def send(self, content=None, *, username=None, embed=None, embeds=None, **kw):
+        text = content or ""
+        for e in ([embed] if embed else []) + list(embeds or []):
+            text += ("\n" if text else "") + "[embed] " + embed_text(e)
+        SENT.append((f"{self.label} as {username}", text))
+
+
+class Channel(Sender):
+    def __init__(self, cid, name):
+        self.id = cid
+        self.name = name
+        self.label = name
+
+    async def webhooks(self):
+        return [Webhook(self.label)]
+
+    async def create_webhook(self, name=None, **kw):
+        return Webhook(self.label)
+
+
+class Thread(discord.Thread, Sender):
+    """A discord.Thread subclass so isinstance checks in the bot pass."""
+
+    def __init__(self, parent, name, tags=()):
+        self.id = next(_ids)
+        self.name = name
+        self.parent_id = parent.id
+        self._parent = parent
+        self._tags = [type("Tag", (), {"name": t})() for t in tags]
+        self.label = f"{parent.name} > {name}"
+        self._starter = None
+
+    @property
+    def parent(self):
+        return self._parent
+
+    @property
+    def applied_tags(self):
+        return self._tags
+
+    async def fetch_message(self, mid):
+        return self._starter
+
+    def typing(self):
+        return Typing()
+
+    async def send(self, *a, **kw):
+        return await Sender.send(self, *a, **kw)
+
+
+class Message:
+    def __init__(self, channel, author, content="", attachments=()):
+        self.id = next(_ids)
+        self.channel = channel
+        self.author = author
+        self.content = content
+        self.attachments = list(attachments)
+        self.created_at = datetime.now(timezone.utc)
+        self.type = discord.MessageType.default
+        self.thread = None
+
+    async def reply(self, content=None, *, embed=None, **kw):
+        SENT.append((f"{self.channel.label} (reply)", (content or "") + embed_text(embed)))
+
+    async def add_reaction(self, emoji):
+        SENT.append((self.channel.label, f"(reaction {emoji})"))
+
+    async def create_thread(self, name, **kw):
+        self.thread = Thread(self.channel, name)
+        return self.thread
+
+
+def since(n):
+    return SENT[n:]
+
+
+def show(title, items):
+    print(f"\n----- {title}")
+    for where, text in items:
+        t = text.replace("\n", " ⏎ ")
+        print(f"  [{where}] {t[:700]}{'…' if len(t) > 700 else ''}")
+
+
+RESULTS = []
+
+
+def check(name, ok, detail=""):
+    RESULTS.append((name, ok))
+    print(f"  {'PASS' if ok else 'FAIL'}: {name} {detail}")
+
+
+def joined(items):
+    return "\n".join(t for _, t in items).lower()
+
+
+async def setup():
+    bot.openai_client = OpenAIClient(
+        os.environ["OPENAI_API_BASE"], os.environ["OPENAI_API_KEY"],
+        os.environ.get("OPENAI_MODEL", "Coder"), timeout=180,
+    )
+    bot.web_search = WebSearch("searxng", None, os.environ["SEARCH_API_BASE"])
+    bot.conv_store = ConversationStore(db_path=os.environ["CONVERSATION_DB_PATH"])
+    bot.conv_store.ensure_default_topic_params()
+    bot.conv_store.set_generation_params(
+        "global", None, {"temperature": 0.7, "top_p": 0.9, "max_tokens": 1024}
+    )
+    bot.load_prompts()
+    bot.build_channel_modes()
+
+
+async def test_chat(kees):
+    chan = Channel(9001, "💬│ai-chat")
+    n = len(SENT)
+    t0 = time.time()
+    m1 = Message(chan, kees, "Hola! Me llamo Kees y mi juego favorito es Valheim. Recuérdalo, por favor.")
+    await bot.route_ai_channel_message(m1)
+    thread = m1.thread
+    m2 = Message(thread, kees, "¿Cómo me llamo y cuál es mi juego favorito? Responde en una frase.")
+    await bot.route_ai_channel_message(m2)
+    m3 = Message(thread, kees, "Now answer in English: name three things to build first in that game.")
+    await bot.route_ai_channel_message(m3)
+    out = since(n)
+    show(f"CHAT ({time.time() - t0:.1f}s)", out)
+    check("chat opens a thread", thread is not None and all(w.startswith("💬│ai-chat >") for w, _ in out))
+    second = joined(out[1:2]) if len(out) > 1 else ""
+    check("chat remembers name and game across turns", "kees" in second and "valheim" in second)
+    check("chat follows language switch", any(w in joined(out[2:]) for w in ("workbench", "build", "shelter", "house")))
+
+
+async def test_search(kees):
+    chan = Channel(9002, "🔎│ai-search")
+    n = len(SENT)
+    t0 = time.time()
+    m = Message(chan, kees, "What is the latest stable release of the Godot game engine and what are its headline features?")
+    await bot.route_ai_channel_message(m)
+    out = since(n)
+    show(f"SEARCH ({time.time() - t0:.1f}s)", out)
+    text = joined(out)
+    check("search answer cites sources inline", "[1]" in text)
+    check("search sends a sources embed with real links", "[embed]" in text and "http" in text)
+    check("search answer is on topic", "godot" in text)
+
+
+async def test_docs(kees):
+    chan = Channel(9003, "📄│ai-docs")
+    # PDF + follow-up
+    n = len(SENT)
+    t0 = time.time()
+    m = Message(chan, kees, "", [Attachment(f"{FIXTURES}/handbook.pdf")])
+    await bot.route_ai_channel_message(m)
+    th = m.thread
+    q = Message(th, kees, "What time does the Valheim server restart, and what is the 2027 donation goal?")
+    await bot.route_ai_channel_message(q)
+    out = since(n)
+    show(f"DOCS PDF ({time.time() - t0:.1f}s)", out)
+    text = joined(out)
+    check("pdf summary mentions its content", "valheim" in text and "palworld" in text)
+    ans = joined(out[-1:])
+    check("pdf follow-up answers from the document", "05:30" in ans and "600" in ans)
+
+    # DOCX in Spanish
+    n = len(SENT)
+    t0 = time.time()
+    m = Message(chan, kees, "Resúmelo en español, por favor.", [Attachment(f"{FIXTURES}/meeting.docx")])
+    await bot.route_ai_channel_message(m)
+    q = Message(m.thread, kees, "Who buys the SSD, by when, and for how much?")
+    await bot.route_ai_channel_message(q)
+    out = since(n)
+    show(f"DOCS DOCX ({time.time() - t0:.1f}s)", out)
+    ans = joined(out[-1:])
+    check("docx summary in Spanish", any(w in joined(out[:2]) for w in ("reunión", "decisión", "presupuesto")))
+    check("docx follow-up facts (Diego, 15 Dec, 129)", "diego" in ans and "15" in ans and "129" in ans)
+
+    # Image
+    n = len(SENT)
+    t0 = time.time()
+    m = Message(chan, kees, "How much did I pay in total and for what?", [Attachment(f"{FIXTURES}/receipt.png")])
+    await bot.route_ai_channel_message(m)
+    q = Message(m.thread, kees, "How many cappuccinos were on it?")
+    await bot.route_ai_channel_message(q)
+    out = since(n)
+    show(f"DOCS IMAGE ({time.time() - t0:.1f}s)", out)
+    check("image text read (total 13.70)", "13.70" in joined(out) or "13,70" in joined(out))
+    check("image follow-up (2 cappuccinos)", any(w in joined(out[-1:]) for w in ("2", "two")))
+
+
+async def test_roleplay(kees):
+    forum = Channel(9004, "🎭│ai-roleplay")
+    n = len(SENT)
+    t0 = time.time()
+    th = Thread(forum, "Rainy café", tags=("role-play",))
+    starter = Message(th, kees, "*I shake the rain off my coat and sit down across from you.* Detective, you wanted to see me?",
+                      [Attachment(f"{FIXTURES}/card.png")])
+    starter.id = th.id
+    th._starter = starter
+    await bot.on_thread_create(th)
+    char = bot.thread_character_data.get(th.id, {})
+    data = char.get("data", {})
+    print(f"\n  card parsed: name={char.get('name')!r} desc={len(data.get('description', ''))} chars "
+          f"first_mes={len(data.get('first_mes', ''))} chars")
+    follow = Message(th, kees, "What case are you working on right now? Keep it short.")
+    await bot.on_message(follow)
+    out = since(n)
+    show(f"ROLEPLAY ({time.time() - t0:.1f}s)", out)
+    check("card parsed (name, description, greeting)", bool(char.get("name")) and len(data.get("description", "")) > 100 and len(data.get("first_mes", "")) > 50)
+    check("replies posted as the character", any(" as " in w and char.get("name", "§") in w for w, _ in out))
+    check("two in-character replies", sum(1 for w, _ in out if " as " in w) >= 2)
+
+
+async def main():
+    await setup()
+    kees = User("Kees")
+    for test in (test_chat, test_search, test_docs, test_roleplay):
+        try:
+            await test(kees)
+        except Exception as e:
+            import traceback
+
+            traceback.print_exc()
+            check(f"{test.__name__} ran without crashing", False, repr(e))
+    await bot.openai_client.close()
+    print("\n===== SUMMARY")
+    for name, ok in RESULTS:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}")
+    sys.exit(0 if all(ok for _, ok in RESULTS) else 1)
+
+
+asyncio.run(main())
