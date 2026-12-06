@@ -206,6 +206,11 @@ async def setup():
     )
     bot.load_prompts()
     bot.build_channel_modes()
+    if os.getenv("MCP_SERVERS"):
+        from chat_tools import ChatTools
+
+        bot.chat_tools = ChatTools(bot.web_search)
+        await bot.chat_tools.setup()
 
 
 async def test_chat(kees):
@@ -240,6 +245,34 @@ async def forum_post(kees, title, tag, content, files=()):
     await bot.on_message(starter)  # must be ignored (no double answer)
     await bot.on_thread_create(th)
     return th
+
+
+async def test_chat_tools(kees):
+    if not bot.chat_tools:
+        print("\n(chat tools not configured, skipped)")
+        return
+    chan = Channel(9001, "💬│ai-chat")
+    cases = [
+        ("Hi! How are you today?", None, None),
+        ("What is the newest Godot release candidate right now, and when did it come out?", "web search", "godot"),
+        ("In Python, how do I sort a list of dicts by one key? Check Stack Overflow or the docs.", ("Stack Overflow",), "sort"),
+        ("Look it up in the encyclopedia: where and when was Alan Turing born?", "offline Wikipedia", "1912"),
+    ]
+    for prompt, want_tool, want_word in cases:
+        n = len(SENT)
+        t0 = time.time()
+        m = Message(chan, kees, prompt)
+        await bot.route_ai_channel_message(m)
+        out = since(n)
+        show(f"CHAT TOOLS ({time.time() - t0:.1f}s): {prompt[:50]}", out)
+        text = joined(out)
+        footer = next((t for _, t in out if "🔧" in t), "")
+        if want_tool is None:
+            check("small talk uses no tools", "🔧" not in text)
+            continue
+        tools = want_tool if isinstance(want_tool, tuple) else (want_tool,)
+        check(f"uses {' or '.join(tools)}", any(t.lower() in footer.lower() for t in tools))
+        check(f"answer mentions '{want_word}'", want_word in text)
 
 
 async def test_search(kees):
@@ -322,7 +355,9 @@ async def test_roleplay(kees):
 async def main():
     await setup()
     kees = User("Kees")
-    for test in (test_chat, test_search, test_docs, test_roleplay):
+    only = set(filter(None, os.getenv("E2E_ONLY", "").split(",")))
+    tests = (test_chat, test_chat_tools, test_search, test_docs, test_roleplay)
+    for test in [t for t in tests if not only or t.__name__ in only]:
         try:
             await test(kees)
         except Exception as e:

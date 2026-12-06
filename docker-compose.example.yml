@@ -19,6 +19,9 @@ services:
       SEARCH_API_BASE: http://searxng:8080
       FORUM_CHANNEL_ID: ""        # 🧵│ai-threads forum (tags: search, docs, role-play, conversation, question, image)
       AI_CHAT_CHANNEL_ID: ""      # 💬│ai-chat
+      # read-only knowledge tools for ai-chat; tokens (SO_MCP_TOKEN, ...) go in .env
+      MCP_SERVERS: "so=http://so-mcp:8000/mcp|SO_MCP_TOKEN;docs=http://docs-mcp:8000/mcp|DOCS_MCP_TOKEN;kiwix=http://kiwix-mcp:8000/mcp|KIWIX_MCP_TOKEN"
+      MCP_TOOL_ALLOWLIST: "search_stackoverflow,get_post,search_stackexchange,get_stackexchange_post,search_docs,get_doc,list_docs,zim_query"
       FEATURE_IMAGE: "false"
       FEATURE_TTS: "false"
       ENABLE_EMBEDDER: "false"
@@ -37,9 +40,12 @@ services:
     logging:
       driver: json-file
       options: {max-size: 10m, max-file: "3"}
-    networks: [default, searxng]
+    networks: [default, searxng, proxy]
 
 networks:
+  proxy:
+    external: true
+    name: nginx-reverse-proxy_default
   searxng:
     external: true
     name: searxng-docker_searxng

@@ -1,0 +1,52 @@
+
+== 💬 ai-chat tools
+  What is the newest Godot release right: 2 AI message(s)
+    - Loquendo-maintainer: As of today, **Godot 4.8 RC2** is the newest release! 🎮 It was released just 2 days ago (December 5th) as the second Release Candidate for version 4.8. This is the final step before the official stable launch of Godot 4.8. You can grab it from the [official download archive](https://godotengine.org/download/archive/4.8-rc2/). -# 🔧 web search [embed] Download Godot 4.8 (rc2) – Godot Engine | Downlo
+    - Loquendo-maintainer: [embed] Sources | Release candidate: Godot 4.8 RC 2: 2 days ago ... Last Friday saw the release of Godot 4.8's first Release Candidate build. As a reminder: RC builds are when we believe the engine has ... [🔗 Source](https://godotengine.org/article/release-candidate-godot-4-8-rc-2/) | Announcements - Godot Forum: Announcements ; Release candidate: Godot 4.8 RC 2 · godot-4 , release , release-candi
+  thread: https://discord.com/channels/155575978536468480/1579233456519647335
+  PASS: What is the newest Godot rel… uses web search
+  In Python, how do I sort a list of dic: 1 AI message(s)
+    - Loquendo-maintainer: To sort a list of dictionaries by a specific key in Python, use the built-in `sorted()` function with the `key` argument. Here’s the basic syntax: ```python my_list = [ {"name": "Alice", "age": 30}, {"name": "Bob", "age": 25}, {"name": "Charlie", "age": 35} ] # Sort by 'age' (ascending) sorted_list = sorted(my_list, key=lambda x: x['age']) # Sort by 'name' (descending) sorted_by_name_desc = sorted
+  thread: https://discord.com/channels/155575978536468480/1579233532507594811
+  PASS: In Python, how do I sort a l… uses Stack Overflow
+  Where and when was Alan Turing born?: 1 AI message(s)
+    - Loquendo-maintainer: Alan Turing was born on **June 23, 1912**, in **Maida Vale, London, England**. 🇬🇧 -# 🔧 offline Wikipedia
+  thread: https://discord.com/channels/155575978536468480/1579233648467648603
+  PASS: Where and when was Alan Turi… uses offline Wikipedia
+  Hey, how are you doing today?: 1 AI message(s)
+    - Loquendo-maintainer: Hey! I'm doing great, thanks for asking! 😊 Just hanging out in the server, ready to chat or help with whatever you need. How about you?
+  thread: https://discord.com/channels/155575978536468480/1579233877157871818
+  PASS: small talk: no tools line
+
+===== SUMMARY
+  PASS  What is the newest Godot rel… uses web search
+  PASS  In Python, how do I sort a l… uses Stack Overflow
+  PASS  Where and when was Alan Turi… uses offline Wikipedia
+  PASS  small talk: no tools line
+
+===== HARNESS
+  PASS  chat opens a thread
+  PASS  chat remembers name and game across turns
+  PASS  chat follows language switch
+  PASS  small talk uses no tools
+  PASS  uses web search
+  PASS  answer mentions 'godot'
+  PASS  uses Stack Overflow
+  PASS  answer mentions 'sort'
+  PASS  uses offline Wikipedia
+  PASS  answer mentions '1912'
+  PASS  search answer cites sources inline
+  PASS  search sends a sources embed with real links
+  PASS  search answer is on topic
+  PASS  search follow-up keeps the topic (sources about Godot)
+  PASS  search follow-up answers the new question (next version)
+  PASS  search post answered once (starter not doubled)
+  PASS  pdf summary mentions its content
+  PASS  pdf follow-up answers from the document
+  PASS  docx summary in Spanish
+  PASS  docx follow-up facts (Diego, 15 Dec, 129)
+  PASS  image text read (total 13.70)
+  PASS  image follow-up (2 cappuccinos)
+  PASS  card parsed (name, description, greeting)
+  PASS  replies posted as the character
+  PASS  two in-character replies
