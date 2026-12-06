@@ -2573,6 +2573,7 @@ async def answer_in_ai_thread(
         f"Use Discord markdown and keep answers focused."
     )
     search_results = []
+    question_block = ""
     history = conv_store.get_recent_messages(thread.id, limit=40) or []
     if mode == "search" and web_search:
         query = prompt
@@ -2612,18 +2613,24 @@ async def answer_in_ai_thread(
                 for i, r in enumerate(search_results, 1)
             )
             system += (
-                "\n\nAnswer the user's latest message using these web search "
-                "results; don't repeat earlier answers. Cite them inline as "
-                "[1], [2] and so on. If they don't answer the question, say so.\n\n"
-                + numbered
+                "\n\nYou answer with web search results, citing them inline as "
+                "[1], [2] and so on. If they don't answer the question, say so."
+            )
+            # Results go next to the question in the last turn, so a small
+            # model answers the new question instead of repeating the old one.
+            question_block = (
+                f"Web search results:\n{numbered}\n\n"
+                f"Question: {prompt}\n\n"
+                "Answer only this question. Do not repeat earlier answers."
             )
         else:
             system += "\n\nWeb search returned nothing; answer from your own knowledge and say so."
     if extra_system:
         system += "\n\n" + extra_system
 
+    final_text = question_block if search_results else prompt
     user_content = (
-        [{"type": "text", "text": prompt}] + images if images else prompt
+        [{"type": "text", "text": final_text}] + images if images else final_text
     )
     messages = [{"role": "system", "content": system}] + history + [
         {"role": "user", "content": user_content}
