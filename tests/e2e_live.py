@@ -156,6 +156,7 @@ class Message:
         self.attachments = list(attachments)
         self.created_at = datetime.now(timezone.utc)
         self.type = discord.MessageType.default
+        self.webhook_id = None
         self.thread = None
 
     async def reply(self, content=None, *, embed=None, **kw):

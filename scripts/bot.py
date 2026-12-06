@@ -162,6 +162,19 @@ AI_ALLOWED_ROLE_IDS = {
     int(x) for x in os.getenv("AI_ALLOWED_ROLE_IDS", "").split(",") if x.strip().isdigit()
 }
 
+# Bots the AI answers as if they were people (for live tests in Discord;
+# empty = every bot is ignored). Webhook posts are never answered.
+TEST_ALLOWED_BOT_IDS = {
+    int(x) for x in os.getenv("TEST_ALLOWED_BOT_IDS", "").split(",") if x.strip().isdigit()
+}
+
+
+def ignored_author(author) -> bool:
+    if not getattr(author, "bot", False):
+        return False
+    return author.id not in TEST_ALLOWED_BOT_IDS or author.id == getattr(bot.user, "id", None)
+
+
 # Documents
 DOC_MAX_BYTES = int(os.getenv("DOC_MAX_BYTES", str(10 * 1024 * 1024)))
 DOC_MAX_CHARS = int(os.getenv("DOC_MAX_CHARS", "80000"))
@@ -2962,7 +2975,7 @@ async def on_thread_create(thread: discord.Thread):
     tag = None
     if FORUM_CHANNEL_ID and thread.parent_id != FORUM_CHANNEL_ID:
         return  # threads in other channels are handled in on_message
-    if starter.author.bot:
+    if ignored_author(starter.author) or starter.webhook_id:
         return
     if "search" in tag_names and FEATURE_SEARCH:
         await run_forum_mode(thread, starter, "search", is_starter=True)
@@ -2993,7 +3006,7 @@ async def on_thread_create(thread: discord.Thread):
 
 @bot.event
 async def on_message(message: discord.Message):
-    if message.author.bot:
+    if ignored_author(message.author) or message.webhook_id:
         return
     if isinstance(message.channel, discord.Thread) and message.id == message.channel.id:
         return  # a forum post's first message is handled by on_thread_create
