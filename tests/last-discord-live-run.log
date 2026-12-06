@@ -1,0 +1,102 @@
+
+== 💬 ai-chat
+  first reply: 2 AI message(s)
+    - Loquendo-maintainer: 
+    - Loquendo-maintainer: ¡Hola Kees! 👋 Qué genial que te guste *Valheim*. Si estás empezando, te recomiendo encarecidamente construir tu **Primera Casa** antes de cualquier cosa más. Es tu santuario seguro y el requisito para avanzar en la historia del juego. Aquí tienes un orden rápido para empezar: 1. **Madera y Piedra:** Recoge madera y piedras (¡cuidado con los lobos mientras lo haces!). 2. **La Estructura Básica:** C
+  follow-up: 1 AI message(s)
+    - Loquendo-maintainer: ¡Hola **Kees**! 👋 Tu juego favorito es **Valheim**. 🛡️🪵 ¿Necesitas ayuda para empezar a construir tu primera casa o algo más?
+  thread: https://discord.com/channels/155575978536468480/1579180152200499322
+  PASS: chat answers in its own thread
+  PASS: chat remembers name and game
+
+== 🧵 search
+  answer: 2 AI message(s)
+    - Loquendo-maintainer: The latest stable release of the Godot engine is **Godot 4.7.2**, which was released on **August 18, 2026** [1]. Here are its headline features: * **HDR Support:** The release includes significant updates to HDR platform support and rendering capabilities [1]. * **Rendering & Shaders:** It introduces polish and improvements to the rendering pipeline, including updates to shaders and the Forward+ r
+    - Loquendo-maintainer: [embed] Sources | Godot 4.7: Stable Release Date, HDR & Key Features - Ziva: Godot 4.7 stable shipped on June 18, 2026. The latest 4.7 release is 4.7.2, from August 18, 2026, and Godot 4.8 is in beta. This article began as a review of the April beta; the feature history below is preserved, with the release status and HDR platform support updated against Godot's 4.7 release notes and HDR implementa
+  follow-up: 2 AI message(s)
+    - Loquendo-maintainer: The latest stable release of the Godot engine is **Godot 4.7.2**, released on **August 18, 2026** [1][5]. Its headline features include: * **HDR Support:** Significant updates to HDR platform support and rendering capabilities [1]. * **Rendering & Shaders:** Improvements to the rendering pipeline, including shader updates and enhancements to the Forward+ renderer [3]. * **UI & Editor:** Notable en
+    - Loquendo-maintainer: [embed] Sources | Blog - Release - Godot Engine: Maintenance release: Godot 3.6.3 Godot 3.6.2 has been our recommended stable LTS version of 3.x for a while now, but the time has come to make a new build, primarily due to changes in requirements for Android and iOS. [🔗 Source](https://godotengine.org/blog/release/) | Godot Versions: Latest Stable, Release Dates and Support Status: The latest stabl
+  thread: https://discord.com/channels/155575978536468480/1579180323239887082
+  PASS: search cites sources and links
+  PASS: search follow-up stays on Godot
+
+== 🧵 docs (PDF)
+  summary: 2 AI message(s)
+    - Loquendo-maintainer: **Document Type:** Kreative Kompas Game Server Handbook * **Valheim Server:** World name is "Khaos Fjord" running on port 2456; restarts daily at 05:30 CET for backups; password shared in the servers-status channel. * **Palworld Server:** Maximum player limit is 16; base raids are disabled; admin on duty in December 2026 is Marta. * **Community Rules:** Griefing is prohibited; bugs must be reporte
+    - Loquendo-maintainer: Ask me anything about the document in this thread.
+  follow-up: 1 AI message(s)
+    - Loquendo-maintainer: The Valheim server restarts every day at **05:30 CET** for backups, and the donation goal for 2027 is **600 euros**. > "The Valheim world... restarts every day at 05:30 CET for backups." > "The donation goal for 2027 is 600 euros."
+  thread: https://discord.com/channels/155575978536468480/1579180527179530382
+  PASS: pdf summary posted
+  PASS: pdf follow-up facts (05:30, 600)
+
+== 🧵 docs (image)
+  reading: 2 AI message(s)
+    - Loquendo-maintainer: Based on the receipt in the image, here is the breakdown: **Total Amount Paid:** * **13.70 EUR** **Items Purchased:** * 2x Cappuccino (7.00 EUR) * 1x Croissant (2.80 EUR) * 1x Orange juice (3.90 EUR)
+    - Loquendo-maintainer: Ask me anything about it in this thread.
+  thread: https://discord.com/channels/155575978536468480/1579180674848395484
+  PASS: image read (13.70)
+
+== 🧵 role-play
+  opening: 2 AI message(s)
+    - Loquendo-maintainer: [embed] Scene | The story begins... | Scenario: ( ScenarioName=London 1994: Shadows & Masks Setting=London, 1994–1995. East End, Dalston, Hoxton, Soho, Covent Garden, City. Scotland Yard headquarters on Broadway. A city in transition: analog technology, rare CCTV, film photography, handwritten case files, informants on pagers, high crime, organized networks, political tension from IRA, nightlife a
+    - Loquendo-maintainer: Error: This webhook does not have a token associated with it
+  follow-up: 1 AI message(s)
+    - Loquendo-maintainer: [embed] Narrator: | Current Situation: The detective studies the stranger with hawk-like intensity, dissecting every micro-expression as rain streaks the café window. He demands to know why the visitor has arrived, warning that he expects immediate answers without pleasantries. The air is thick with unspoken tension and the scent of w... | Location: ( ScenarioName=London 1994: Shadows & Masks Sett
+  thread: https://discord.com/channels/155575978536468480/1579180751864340572
+  FAIL: role-play replies as the character (webhook)
+  PASS: role-play answers the follow-up
+
+===== SUMMARY
+  PASS  chat answers in its own thread
+  PASS  chat remembers name and game
+  PASS  search cites sources and links
+  PASS  search follow-up stays on Godot
+  PASS  pdf summary posted
+  PASS  pdf follow-up facts (05:30, 600)
+  PASS  image read (13.70)
+  FAIL  role-play replies as the character (webhook)
+  PASS  role-play answers the follow-up
+
+== 🧵 search
+  answer: 2 AI message(s)
+    - Loquendo-maintainer: As of today (December 6, 2026), the latest stable release of the Godot engine is **Godot 4.7.2**. This maintenance update was released on **August 18, 2026** [1]. While Godot 4.8 has reached its first beta stage in October 2026 with features frozen for bug fixing [4], the 4.7 series remains the current stable standard. Headline features introduced in the 4.7 series include: * **Advanced Lighting:*
+    - Loquendo-maintainer: [embed] Sources | Godot 4.7: Stable Release Date, HDR & Key Features - Ziva: Godot 4.7 stable shipped on June 18, 2026. The latest 4.7 release is 4.7.2, from August 18, 2026, and Godot 4.8 is in beta. This article began as a review of the April beta; the feature history below is preserved, with the release status and HDR platform support updated against Godot's 4.7 release notes and HDR implementa
+  follow-up: 2 AI message(s)
+    - Loquendo-maintainer: The latest stable release of the Godot engine is **Godot 4.7.2**, which was released on **August 18, 2026** [1][6]. ### Headline Features Key features introduced in the 4.7 series (including the 4.7.2 maintenance update) include: * **Advanced Lighting:** Introduction of `AreaLight3D` and significant improvements to HDR rendering support [1][2]. * **XR Support:** First-class support for Steam Frame
+    - Loquendo-maintainer: [embed] Sources | Blog - Release - Godot Engine: Maintenance release: Godot 3.6.3 Godot 3.6.2 has been our recommended stable LTS version of 3.x for a while now, but the time has come to make a new build, primarily due to changes in requirements for Android and iOS. [🔗 Source](https://godotengine.org/blog/release/) | Godot Versions: Latest Stable, Release Dates and Support Status: The latest stabl
+  thread: https://discord.com/channels/155575978536468480/1579181585218146484
+  PASS: search cites sources and links
+  PASS: search follow-up stays on Godot and answers it (next version)
+
+== 🧵 role-play
+  opening: 2 AI message(s)
+    - Loquendo-maintainer: [embed] Scene | The story begins... | Scenario: ( ScenarioName=London 1994: Shadows & Masks Setting=London, 1994–1995. East End, Dalston, Hoxton, Soho, Covent Garden, City. Scotland Yard headquarters on Broadway. A city in transition: analog technology, rare CCTV, film photography, handwritten case files, informants on pagers, high crime, organized networks, political tension from IRA, nightlife a
+    - Eleanor Winters: [embed] Eleanor Winters says: | **"See you? No. I was merely **wasting** time. But you... you look like you know how to waste time well. So, tell me. Are you here to file a complaint about the noise, or are you just another shadow looking for a name?"** **I don't move from the chair, letting the silence stretch between us like a thin wire. My green eyes lock onto yours, unblinking and assessing, w
+  follow-up: 1 AI message(s)
+    - Loquendo-maintainer: [embed] Narrator: | Current Situation: The detective remains seated in the dim room, letting silence stretch between them while he opens his cigarette case. He takes a long drag and exhales smoke toward the visitor, challenging them to explain their presence. The detective demands to know if the visitor is there to file a complaint or... | Location: ( ScenarioName=London 1994: Shadows & Masks Sett
+  thread: https://discord.com/channels/155575978536468480/1579181791632429100
+  PASS: role-play replies as the character (webhook)
+  PASS: role-play answers the follow-up
+
+===== SUMMARY
+  PASS  search cites sources and links
+  PASS  search follow-up stays on Godot and answers it (next version)
+  PASS  role-play replies as the character (webhook)
+  PASS  role-play answers the follow-up
+
+== 🧵 search
+  answer: 2 AI message(s)
+    - Loquendo-maintainer: As of today, December 6, 2026, the latest stable release of the Godot engine is **version 4.7.2**. This maintenance update, released on September 8, 2026, focuses on stability and bug fixes rather than introducing major new features, though it builds upon the core capabilities added in the 4.7 series [1]. The headline features introduced with the initial 4.7 stable release (June 18, 2026) include:
+    - Loquendo-maintainer: [embed] Sources | What's New in Godot 4.7: AreaLight3D, HDR and More: Already on the 4.7 series? Read the Godot 4.7.2 maintenance update guide for the latest stable patch checked September 8, 2026, with practical project verification steps. Godot 4.7 adds lighting features, UI animation controls, Android workflow improvements, and editor tools. This overview explains which changes to investigate f
+  follow-up: 2 AI message(s)
+    - Loquendo-maintainer: The next version, **Godot 4.8**, is currently in beta. The latest beta (Beta 4) was released on **November 18, 2026**, and it may be the final snapshot of this cycle before the stable release [2][6].
+    - Loquendo-maintainer: [embed] Sources | Blog - Release - Godot Engine: Maintenance release: Godot 3.6.3 Godot 3.6.2 has been our recommended stable LTS version of 3.x for a while now, but the time has come to make a new build, primarily due to changes in requirements for Android and iOS. [🔗 Source](https://godotengine.org/blog/release/) | Godot Versions: Latest Stable, Release Dates and Support Status: The latest stabl
+  thread: https://discord.com/channels/155575978536468480/1579182534938329168
+  PASS: search cites sources and links
+  follow-up opening: the next version, **godot 4.8**, is currently in beta. the latest beta (beta 4) was released on **november 18, 2026**, and it may be the final snapshot of this cycle before the stable release [2][6].
+  PASS: search follow-up answers the new question (next version)
+
+===== SUMMARY
+  PASS  search cites sources and links
+  PASS  search follow-up answers the new question (next version)
