@@ -2519,6 +2519,116 @@ async def run_forum_mode(thread, message, mode: str, is_starter: bool):
         _user_busy.discard(message.author.id)
 
 
+# ==================== !ask / /ask in other channels ====================
+ASK_ENABLED = os.getenv("FEATURE_ASK", "true").lower() == "true"
+ASK_PREFIX = "!ask"
+ASK_THREAD_PREFIX = "❓"
+ASK_BLOCKED_CATEGORY_WORDS = [
+    w.strip().lower() for w in os.getenv("ASK_BLOCKED_CATEGORY_WORDS", "admin").split(",") if w.strip()
+]
+ASK_BLOCKED_IDS = {
+    int(x) for x in os.getenv("ASK_BLOCKED_IDS", "").replace(" ", "").split(",") if x.isdigit()
+}
+
+
+def ask_allowed_in(channel) -> bool:
+    """!ask works in normal text channels, not in admin categories or voice chats."""
+    if not isinstance(channel, discord.TextChannel):
+        return False
+    if channel.id in ASK_BLOCKED_IDS or (channel.category_id or 0) in ASK_BLOCKED_IDS:
+        return False
+    cat = (channel.category.name if channel.category else "").lower()
+    return not any(w in cat for w in ASK_BLOCKED_CATEGORY_WORDS)
+
+
+def is_ask_thread(channel) -> bool:
+    return (
+        isinstance(channel, discord.Thread)
+        and bot.user is not None
+        and channel.owner_id == bot.user.id
+        and channel.name.startswith(ASK_THREAD_PREFIX)
+        and ask_allowed_in(channel.parent)
+    )
+
+
+async def run_ask(message: discord.Message, thread: discord.Thread, question: str):
+    """Answer in an ask thread with the ai-chat tools. Same limits as ai-chat."""
+    _user_busy.add(message.author.id)
+    try:
+        await answer_in_ai_thread(
+            message, thread, "chat", allow_tools=True, prompt_override=question
+        )
+    except Exception as e:
+        logger.error(f"ask handler failed: {e}", exc_info=True)
+        try:
+            await thread.send("Something went wrong while answering. Try again in a moment.")
+        except Exception:
+            pass
+    finally:
+        _user_busy.discard(message.author.id)
+
+
+async def ask_gate(message: discord.Message) -> bool:
+    """True when the user may ask now; reacts or replies otherwise."""
+    if not user_allowed(message.author):
+        return False
+    if message.author.id in _user_busy:
+        await message.add_reaction("⏳")
+        return False
+    if rate_limited(message.author.id):
+        await message.reply(
+            "Slow down a little, try again in a minute.",
+            mention_author=False,
+            delete_after=15,
+        )
+        return False
+    return True
+
+
+async def route_ask_message(message: discord.Message) -> bool:
+    """`!ask <question>` in a text channel opens a thread and answers there;
+    later messages in that thread continue the conversation."""
+    if not ASK_ENABLED or message.type not in (
+        discord.MessageType.default, discord.MessageType.reply
+    ):
+        return False
+    channel = message.channel
+    if is_ask_thread(channel):
+        text = (message.content or "").strip()
+        if text.lower().startswith(ASK_PREFIX):
+            text = text[len(ASK_PREFIX):].strip()
+        if not text and not message.attachments:
+            return True
+        if await ask_gate(message):
+            await run_ask(message, channel, text)
+        return True
+    content = (message.content or "").strip()
+    if not (content.lower() == ASK_PREFIX or content.lower().startswith(ASK_PREFIX + " ")
+            or content.lower().startswith(ASK_PREFIX + "\n")):
+        return False
+    if not ask_allowed_in(channel):
+        return True
+    question = content[len(ASK_PREFIX):].strip()
+    if not question and not message.attachments:
+        await message.reply(
+            "Write your question after the command, like `!ask how do black holes form?`",
+            mention_author=False, delete_after=20,
+        )
+        return True
+    if not await ask_gate(message):
+        return True
+    try:
+        thread = await message.create_thread(
+            name=thread_title(ASK_THREAD_PREFIX, question or message.attachments[0].filename),
+            auto_archive_duration=1440,
+        )
+    except discord.HTTPException as e:
+        logger.warning(f"ask: could not create a thread in #{channel}: {e}")
+        return True
+    await run_ask(message, thread, question)
+    return True
+
+
 async def route_ai_channel_message(message: discord.Message) -> bool:
     """Handle messages in the AI CHAT text channels and their threads.
     Returns True when the message belonged to one of them."""
@@ -2576,9 +2686,9 @@ async def route_ai_channel_message(message: discord.Message) -> bool:
 
 async def answer_in_ai_thread(
     message: discord.Message, thread: discord.Thread, mode: str, extra_system: str = "",
-    allow_tools: bool = False,
+    allow_tools: bool = False, prompt_override: Optional[str] = None,
 ):
-    prompt = (message.content or "").strip()
+    prompt = (prompt_override if prompt_override is not None else message.content or "").strip()
     images = await image_parts_from_message(message)
     if not prompt and not images:
         return
@@ -3140,7 +3250,17 @@ async def on_ready():
                     await asyncio.sleep(1)
 
     await load_forum_threads()
-    # await bot.tree.sync()
+    if os.getenv("SYNC_COMMANDS", "true").lower() == "true":
+        # only /ask is public; the old test commands stay unregistered
+        for name in ("question", "get-model-name"):
+            bot.tree.remove_command(name)
+        if not ASK_ENABLED:
+            bot.tree.remove_command("ask")
+        try:
+            synced = await bot.tree.sync()
+            logger.info(f"Slash commands synced: {[c.name for c in synced]}")
+        except Exception as e:
+            logger.warning(f"Slash command sync failed: {e}")
 
 
 @bot.event
@@ -3205,6 +3325,8 @@ async def on_message(message: discord.Message):
         return  # a forum post's first message is handled by on_thread_create
     if await route_ai_channel_message(message):
         return
+    if await route_ask_message(message):
+        return
     if (
         isinstance(message.channel, discord.Thread)
         and message.channel.id in thread_types
@@ -3226,6 +3348,48 @@ async def on_message(message: discord.Message):
 @app_commands.describe(prompt="Your question")
 async def question_cmd(interaction: discord.Interaction, prompt: str):
     await generate_question_response(interaction, prompt)
+
+
+@bot.tree.command(name="ask", description="Ask Loquendo AI; it answers in a new thread")
+@app_commands.describe(question="Your question")
+async def ask_cmd(interaction: discord.Interaction, question: str):
+    channel = interaction.channel
+    if not ASK_ENABLED or not ask_allowed_in(channel):
+        await interaction.response.send_message(
+            "This command doesn't work here. Try it in a normal text channel.", ephemeral=True
+        )
+        return
+    if not user_allowed(interaction.user):
+        await interaction.response.send_message("You can't use the AI here.", ephemeral=True)
+        return
+    if interaction.user.id in _user_busy or rate_limited(interaction.user.id):
+        await interaction.response.send_message(
+            "One question at a time, and at most a few a minute. Try again shortly.",
+            ephemeral=True,
+        )
+        return
+    question = question.strip()[:1800]
+    await interaction.response.send_message(
+        f"❓ **{interaction.user.display_name}** asked: {question}",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    starter = await interaction.original_response()
+    try:
+        thread = await starter.create_thread(
+            name=thread_title(ASK_THREAD_PREFIX, question), auto_archive_duration=1440
+        )
+    except discord.HTTPException as e:
+        logger.warning(f"/ask: could not create a thread: {e}")
+        await interaction.followup.send("I couldn't open a thread here.", ephemeral=True)
+        return
+
+    class _Asker:  # answer_in_ai_thread needs a message-like object
+        author = interaction.user
+        content = question
+        attachments: list = []
+        id = starter.id
+
+    await run_ask(_Asker(), thread, question)
 
 
 @bot.tree.command(
