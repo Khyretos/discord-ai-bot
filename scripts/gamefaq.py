@@ -8,6 +8,8 @@ Settings:
   FEATURE_GAMEFAQ      true/false (default true when GAMING_BIBLE_URL is set)
   GAMING_BIBLE_URL     http://gaming-bible:8000/mcp
   GAMING_BIBLE_TOKEN   bearer token (from .env, never logged)
+  GAMEFAQ_ALLOWED_IDS  extra channel ids where !gamefaq works even inside admin categories
+                       (e.g. a bot-testing channel), comma-separated
 """
 
 import asyncio
@@ -29,6 +31,10 @@ THREAD_PREFIX = "🎮"
 ORANGE = 0xF3941F
 GREY = 0x5C5470
 DESC_MAX = 3500
+
+ALLOWED_IDS = {
+    int(x) for x in os.getenv("GAMEFAQ_ALLOWED_IDS", "").replace(" ", "").split(",") if x.isdigit()
+}
 
 _client: Optional[MCPClient] = None
 

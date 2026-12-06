@@ -2672,7 +2672,9 @@ async def route_gamefaq_message(message: discord.Message) -> bool:
         return True
     if question is None:
         return False
-    if not ask_allowed_in(channel) or isinstance(channel, discord.Thread):
+    if isinstance(channel, discord.Thread) or not (
+        channel.id in gamefaq.ALLOWED_IDS or ask_allowed_in(channel)
+    ):
         return True
     if not question:
         await message.reply(
