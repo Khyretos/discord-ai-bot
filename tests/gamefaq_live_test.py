@@ -69,7 +69,7 @@ def wait_thread(msg_id, timeout=60):
 
 
 def wait_done(thread_id, timeout=480):
-    """Wait until the pager message no longer says 'still working'."""
+    """Wait until the pager message (the one with buttons) has its answer."""
     end = time.time() + timeout
     last = None
     while time.time() < end:
@@ -78,15 +78,19 @@ def wait_done(thread_id, timeout=480):
             if m["author"]["id"] != AI_BOT:
                 continue
             for e in m.get("embeds") or []:
-                foot = (e.get("footer") or {}).get("text", "")
-                if foot.startswith("Page "):
+                if m.get("components"):
                     last = (m, e)
-                    if "still working" not in foot:
+                    foot = (e.get("footer") or {}).get("text", "")
+                    if "still working" not in foot and not (e.get("description") or "").startswith("✍️"):
                         return m, e, msgs
                 if "went wrong" in (m.get("content") or "") or "couldn't find" in (e.get("description") or ""):
                     return m, e, msgs
         time.sleep(5)
     return (last or (None, None)) + (None,)
+
+
+def buttons(m):
+    return [c.get("label") for row in m.get("components") or [] for c in row.get("components") or []]
 
 
 results = []
@@ -107,8 +111,11 @@ for i, (platform, q) in enumerate(QUESTIONS):
         verdict = "FAIL no answer"
     else:
         foot = (e.get("footer") or {}).get("text", "")
-        verdict = "PASS" if foot.startswith("Page ") and "still working" not in foot else "FAIL " + foot[:80]
-        print(f"[{i}] {platform}: {verdict} {secs}s {link}\n    title: {e.get('title')}\n    footer: {foot[:160]}\n    text: {(e.get('description') or '')[:300]!r}", flush=True)
+        btn = buttons(m)
+        ok = m.get("components") and "still working" not in foot and "Game info" in btn and "Sources" in btn
+        verdict = "PASS" if ok else "FAIL " + foot[:80]
+        thumb = bool((e.get("thumbnail") or {}).get("url"))
+        print(f"[{i}] {platform}: {verdict} {secs}s {link}\n    title: {e.get('title')} cover={thumb} buttons={btn}\n    footer: {foot[:160]}\n    text: {(e.get('description') or '')[:300]!r}", flush=True)
     results.append((platform, q, verdict, link, secs))
 
 print("\nSUMMARY")

@@ -194,13 +194,29 @@ def overview_page(info: dict) -> discord.Embed:
     return e
 
 
-def answer_page(info: dict, answer: str, refs: List[str]) -> discord.Embed:
-    e = discord.Embed(title=f"Answer · {info['title']}", description=clip(answer, DESC_MAX), color=ORANGE)
-    if refs:
-        e.add_field(name="Sources", value=clip("\n".join(refs), 1000), inline=False)
-    e.set_footer(text="Written by Loquendo AI from the sources listed · check codes on your own copy")
+def answer_page(info: dict, answer: str) -> discord.Embed:
+    year = (info.get("first_release") or "")[:4]
+    e = discord.Embed(title=info["title"] + (f" ({year})" if year else ""), description=clip(answer, DESC_MAX), color=ORANGE)
+    if info.get("cover"):
+        e.set_thumbnail(url=info["cover"])
+    e.set_footer(text="Answer by Loquendo AI · 📜 Sources lists where it comes from · check codes on your own copy")
     return e
 
+
+def working_page(info: dict) -> discord.Embed:
+    e = discord.Embed(title=info["title"], description="✍️ Working on the answer… the guide and cheat pages are already here (▶).", color=GREY)
+    if info.get("cover"):
+        e.set_thumbnail(url=info["cover"])
+    return e
+
+
+def sources_page(info: dict, refs: List[str], web_results: List[dict]) -> discord.Embed:
+    lines = list(refs)
+    src = info.get("source", {})
+    lines.append(f"• Game info and cover: [IGDB]({src.get('url') or 'https://www.igdb.com'}) · fetched {src.get('fetched', today())}")
+    e = discord.Embed(title=f"📜 Sources · {info['title']}", description=clip("\n".join(lines), DESC_MAX), color=GREY)
+    e.set_footer(text=f"Guides and codes stay their authors' work · looked up {today()}")
+    return e
 
 def cheat_pages(info: dict, cheats: dict) -> List[discord.Embed]:
     sets = cheats.get("sets") or []
@@ -249,22 +265,36 @@ def web_page(info: dict, results: List[dict]) -> Optional[discord.Embed]:
 
 
 class Pager(discord.ui.View):
-    """Buttons to page through the embeds. Anyone in the thread can page."""
+    """Answer first. ◀ ▶ page through the answer and its detail pages (guides, cheats,
+    web); 🎮 shows the game info, 📜 the sources. Pressing 🎮 or 📜 again goes back."""
 
-    def __init__(self, pages: List[discord.Embed]):
+    def __init__(self, info_page: discord.Embed):
         super().__init__(timeout=3600)
-        self.pages = pages
+        self.pages: List[discord.Embed] = []
+        self.info_page = info_page
+        self.sources: Optional[discord.Embed] = None
         self.index = 0
+        self.mode = "pages"  # pages | info | sources
         self.working = True
         self.message: Optional[discord.Message] = None
 
     def render(self) -> discord.Embed:
-        e = self.pages[self.index].copy()
-        total = f"{len(self.pages)}" if not self.working else f"{len(self.pages)}+, still working"
-        foot = e.footer.text or ""
-        e.set_footer(text=f"Page {self.index + 1} of {total} · {foot}"[:2048])
-        self.prev.disabled = self.index == 0
-        self.next.disabled = self.index >= len(self.pages) - 1
+        if self.mode == "info":
+            e = self.info_page
+        elif self.mode == "sources" and self.sources is not None:
+            e = self.sources
+        else:
+            self.mode = "pages"
+            e = self.pages[self.index].copy()
+            total = f"{len(self.pages)}" if not self.working else f"{len(self.pages)}+, still working"
+            if len(self.pages) > 1 or self.working:
+                e.set_footer(text=f"Page {self.index + 1} of {total} · {e.footer.text or ''}"[:2048])
+        many = self.mode == "pages" and len(self.pages) > 1
+        self.prev.disabled = not many or self.index == 0
+        self.next.disabled = not many or self.index >= len(self.pages) - 1
+        self.info.style = discord.ButtonStyle.primary if self.mode == "info" else discord.ButtonStyle.secondary
+        self.src.style = discord.ButtonStyle.primary if self.mode == "sources" else discord.ButtonStyle.secondary
+        self.src.disabled = self.sources is None
         return e
 
     async def refresh(self):
@@ -274,15 +304,32 @@ class Pager(discord.ui.View):
             except discord.HTTPException as ex:
                 logger.warning(f"gamefaq: edit failed: {ex}")
 
+    async def show(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(embed=self.render(), view=self)
+
     @discord.ui.button(label="◀", style=discord.ButtonStyle.secondary)
     async def prev(self, interaction: discord.Interaction, _):
-        self.index = max(0, self.index - 1)
-        await interaction.response.edit_message(embed=self.render(), view=self)
+        if self.mode == "pages":
+            self.index = max(0, self.index - 1)
+        self.mode = "pages"
+        await self.show(interaction)
 
     @discord.ui.button(label="▶", style=discord.ButtonStyle.secondary)
     async def next(self, interaction: discord.Interaction, _):
-        self.index = min(len(self.pages) - 1, self.index + 1)
-        await interaction.response.edit_message(embed=self.render(), view=self)
+        if self.mode == "pages":
+            self.index = min(len(self.pages) - 1, self.index + 1)
+        self.mode = "pages"
+        await self.show(interaction)
+
+    @discord.ui.button(label="Game info", emoji="🎮", style=discord.ButtonStyle.secondary)
+    async def info(self, interaction: discord.Interaction, _):
+        self.mode = "pages" if self.mode == "info" else "info"
+        await self.show(interaction)
+
+    @discord.ui.button(label="Sources", emoji="📜", style=discord.ButtonStyle.secondary)
+    async def src(self, interaction: discord.Interaction, _):
+        self.mode = "pages" if self.mode == "sources" else "sources"
+        await self.show(interaction)
 
     async def on_timeout(self):
         if self.message:
@@ -340,10 +387,8 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
         if isinstance(r, Exception):
             logger.warning(f"gamefaq: bible call failed: {r}")
 
-    pages: List[discord.Embed] = [overview_page(info)]
-    pages += guide_pages(info, guides)
-    pages += cheat_pages(info, cheats)
-    pager = Pager(pages)
+    pager = Pager(overview_page(info))
+    pager.pages = [working_page(info)] + guide_pages(info, guides) + cheat_pages(info, cheats)
     pager.message = await thread.send(embed=pager.render(), view=pager)
     await step(f"🌐 Bible pages are up. Searching the web for what's missing… (3/4)")
 
@@ -360,19 +405,19 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     for x in (guides.get("excerpts") or []):
         n += 1
         s = x["source"]
-        refs.append(f"[{n}] [{x['page']}]({s['url']}) · {s['author']} · written {s.get('written') or '?'}")
+        refs.append(f"[{n}] [{x['page']}]({s['url']}) · {s['author']} · {s.get('licence', '')} · written {s.get('written') or '?'} · {s.get('version', '')}")
         ctx.append(f"[{n}] Guide {x['page']} / {x.get('heading', '')}:\n{x['text'][:1800]}")
     if cheats.get("sets"):
         n += 1
         s = cheats["source"]
-        refs.append(f"[{n}] [libretro cheat database]({s['url']}) · {s['licence']}")
+        refs.append(f"[{n}] [libretro cheat database]({s['url']}) · {s['author']} · {s['licence']} · revision {s.get('version') or '?'}")
         lines = []
         for cs in cheats["sets"][:6]:
             lines += [f"{cs['file']} ({cs['device']}): {c['desc']} = {c['code']}" for c in cs["codes"][:6]]
         ctx.append(f"[{n}] Cheat codes:\n" + "\n".join(lines))
     for r in web_results:
         n += 1
-        refs.append(f"[{n}] [{r['title'][:80]}]({r['link']})")
+        refs.append(f"[{n}] [{r['title'][:80]}]({r['link']}) · web, fetched {today()}")
         ctx.append(f"[{n}] Web: {r['title']}\n{r.get('snippet', '')}")
 
     await step("✍️ Writing the answer… (4/4)")
@@ -390,12 +435,14 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     if not answer:
         answer = "I couldn't write an answer this time, but the pages below hold what the bible and the web have."
 
-    pager.pages.insert(1, answer_page(info, answer, refs))
+    pager.pages[0] = answer_page(info, answer)
     wp = web_page(info, web_results)
     if wp:
         pager.pages.append(wp)
+    pager.sources = sources_page(info, refs, web_results)
     pager.working = False
-    pager.index = 1  # open on the answer
+    pager.mode = "pages"
+    pager.index = 0  # always open on the answer
     await pager.refresh()
     try:
         await status.delete()
