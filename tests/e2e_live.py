@@ -279,6 +279,7 @@ async def test_chat_tools(kees):
         ("What is the newest Godot release candidate right now, and when did it come out?", "web search", "godot"),
         ("In Python, how do I sort a list of dicts by one key? Check Stack Overflow or the docs.", ("Stack Overflow",), "sort"),
         ("Look it up in the encyclopedia: where and when was Alan Turing born?", "offline Wikipedia", "1912"),
+        ("What is the best early-game food in Valheim?", "web search", "valheim"),
     ]
     for prompt, want_tool, want_word in cases:
         n = len(SENT)
