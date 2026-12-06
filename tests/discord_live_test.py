@@ -27,7 +27,7 @@ if not TOKEN.lower().startswith("bot "):
     TOKEN = "Bot " + TOKEN
 CMD = sys.argv[1]
 FIX = sys.argv[2] if len(sys.argv) > 2 else "."
-ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else {"chat", "search", "pdf", "image", "roleplay"}
+ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else {"chat", "tools", "search", "pdf", "image", "roleplay"}
 
 
 def call(method, path, body=None, files=None):
@@ -81,7 +81,8 @@ def wait_for_ai(channel_id, after_id, want=1, timeout=180):
     seen, last_new, start = [], time.time(), time.time()
     while time.time() - start < timeout:
         msgs = call("GET", f"/channels/{channel_id}/messages?after={after_id}&limit=50") or []
-        ai = [m for m in msgs if m["author"]["id"] == AI_BOT or m.get("webhook_id")]
+        ai = [m for m in msgs if (m["author"]["id"] == AI_BOT or m.get("webhook_id"))
+              and m.get("type", 0) in (0, 19)]  # skip the thread-starter system message
         if len(ai) > len(seen):
             seen, last_new = ai, time.time()
         if len(seen) >= want and time.time() - last_new > 8:
@@ -142,6 +143,27 @@ def main():
         print("  thread:", link(thread_id))
         check("chat answers in its own thread", bool(replies))
         check("chat remembers name and game", any("kees" in text_of(x).lower() and "valheim" in text_of(x).lower() for x in r2))
+
+    # 1b. ai-chat tools
+    if "tools" in ONLY:
+        print("\n== 💬 ai-chat tools")
+        cases = [
+            ("[live test] What is the newest Godot release right now?", "web search", "godot"),
+            ("[live test] In Python, how do I sort a list of dicts by one key?", "Stack Overflow", "sort"),
+            ("[live test] Where and when was Alan Turing born?", "offline Wikipedia", "1912"),
+            ("[live test] Hey, how are you doing today?", None, ""),
+        ]
+        for q, tool, word in cases:
+            m = call("POST", f"/channels/{AI_CHAT}/messages", {"content": q})
+            time.sleep(4)
+            r = wait_for_ai(m["id"], m["id"], timeout=200)
+            show(q[12:50], r)
+            print("  thread:", link(m["id"]))
+            a = " ".join(text_of(x) for x in r)
+            if tool:
+                check(f"{q[12:40]}… uses {tool}", tool in a and word in a.lower())
+            else:
+                check("small talk: no tools line", bool(r) and "🔧" not in a)
 
     # 2. search
     if "search" in ONLY:

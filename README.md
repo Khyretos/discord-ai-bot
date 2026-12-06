@@ -9,6 +9,7 @@ The plan and channel spec are in [docs/ai-chat-plan.md](docs/ai-chat-plan.md).
 | Feature | Where | Flag (default) |
 |---|---|---|
 | Chat: each message opens a thread, the thread is the conversation | `AI_CHAT_CHANNEL_ID` text channel | `FEATURE_CHAT=true` |
+| Chat tools: web search, Stack Overflow + developer docs, offline Wikipedia (read-only MCP, allowlisted) | ai-chat threads only | `FEATURE_CHAT_TOOLS=true`, `MCP_SERVERS`, `MCP_TOOL_ALLOWLIST` |
 | Web search with numbered sources (SearXNG or DuckDuckGo); follow-ups keep the topic | forum post tagged `search` | `FEATURE_SEARCH=true` + `SEARCH_PROVIDER` |
 | Documents (PDF, DOCX, TXT, MD up to 10 MB) and images to a summary, then questions in the post | forum post tagged `docs` | `FEATURE_DOCS=true`, `FEATURE_VISION=true` |
 | Roleplay with PNG character cards; also `conversation` and `question` posts | forum post tagged `role-play` (`FORUM_CHANNEL_ID`) | `FEATURE_ROLEPLAY=true` |

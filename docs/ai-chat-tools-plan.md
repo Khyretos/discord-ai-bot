@@ -14,7 +14,7 @@ The Coder model (Qwen3.5-9B on OVMS) does OpenAI tool calling. Tested: it called
 | so-mcp (Stack Overflow + Stack Exchange) | kireserver, proxy network | `search_stackoverflow`, `get_post`, `search_stackexchange`, `get_stackexchange_post` | **Include**: read-only public Q&A (CC BY-SA) |
 | docs-mcp (developer docs) | kireserver, proxy network | `search_docs`, `get_doc`, `list_docs` | **Include**: read-only public docs |
 | kiwix-mcp (offline Wikipedia en/es/nl, Wikibooks, ArchWiki, Gentoo) | kireserver, proxy network | `zim_query` (read-only) | **Include** ("the wiki one"); never `synthesize=true` (80 s at full CPU) |
-| blender-mcp (Kompanion BLD-02/03) | kireserver, proxy network | `blender_scene` | **Include, limited**: declarative plan, no code; renders a PNG |
+| blender-mcp (Kompanion BLD-02/03) | kireserver, proxy network | `blender_scene` | **Left out for now** (Kees). Was: declarative plan, no code; renders a PNG |
 | | | `blender_run`, `blender_render` | **Exclude**: run arbitrary Python (bpy) inside a container on the proxy network |
 | khy-mcp (Khymera Engine, 46 tools) | kireserver → ssh soucouyant | build, write, edit, open, play… | **Exclude**: writes the repo, drives the editor on soucouyant, one agent at a time. Possible later: only `docs` + `lessons` (manual search) |
 | forma (forma-3d, headless 3D modeling) | soucouyant, Claude config only (npx) | eval, tx, inspect, export | **Later**: needs a Node runtime next to the bot; could export STL/GLB files. Not running as a service today |
@@ -44,3 +44,11 @@ The Coder model (Qwen3.5-9B on OVMS) does OpenAI tool calling. Tested: it called
 - A Blender render runs Cycles on 8 CPU cores of kireserver (up to 5 min), and its picture check calls the Qwen vision model through Ollama on soucouyant.
 - A kiwix search takes 5 to 12 s.
 - Every tool round is one more Coder call, about 1 to 3 s each.
+
+## 5. As built (2026-12-06)
+
+- Kees: Blender stays out for now; it is not connected.
+- The 9B model chose badly between many raw MCP tools, so it gets three simple ones: `web_search`, `code_search` (Stack Overflow + developer docs in one call) and `wiki_search` (reads the named article directly with `get article`, searches only when there is no such article; a miss costs kiwix about 20 s). Raw MCP tools stay callable but are not offered (`CHAT_TOOLS_OFFER_RAW=false`).
+- Backup router: when the model answers without a tool on the first round, one short JSON call (temperature 0) decides web / code / wiki / none, and the bot runs that lookup for it. Small talk stays tool-free.
+- Tools only run in 💬 ai-chat threads; forum docs follow-ups no longer trigger them.
+- Proof: e2e harness 25/25; live Discord test 4/4 (web, Stack Overflow, offline Wikipedia, small talk without tools).
