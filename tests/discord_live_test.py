@@ -21,13 +21,14 @@ GUILD = "155575978536468480"
 AI_CHAT = "1579141888945164421"
 FORUM = "1477673647689699408"
 AI_BOT = "1579128257008247096"
+GENERAL = "155575978536468480"   # 💬│general
 
 TOKEN = sys.stdin.read().strip()
 if not TOKEN.lower().startswith("bot "):
     TOKEN = "Bot " + TOKEN
 CMD = sys.argv[1]
 FIX = sys.argv[2] if len(sys.argv) > 2 else "."
-ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else {"chat", "tools", "search", "pdf", "image", "roleplay"}
+ONLY = set(sys.argv[3].split(",")) if len(sys.argv) > 3 else {"chat", "tools", "ask", "search", "pdf", "image", "roleplay"}
 
 
 def call(method, path, body=None, files=None):
@@ -164,6 +165,22 @@ def main():
                 check(f"{q[12:40]}… uses {tool}", tool in a and word in a.lower())
             else:
                 check("small talk: no tools line", bool(r) and "🔧" not in a)
+
+    # 1c. !ask in a normal channel
+    if "ask" in ONLY:
+        print("\n== !ask in 💬│general")
+        m = call("POST", f"/channels/{GENERAL}/messages",
+                 {"content": "!ask [live test] What is the newest stable Godot release?"})
+        time.sleep(5)
+        r = wait_for_ai(m["id"], m["id"], timeout=200)
+        show("answer", r)
+        follow = call("POST", f"/channels/{m['id']}/messages", {"content": "And in one sentence, what is my question about?"})
+        r2 = wait_for_ai(m["id"], follow["id"], timeout=200)
+        show("follow-up", r2)
+        print("  thread:", link(m["id"]))
+        a = " ".join(text_of(x) for x in r)
+        check("!ask opens a thread and answers with web search", "godot" in a.lower() and "web search" in a)
+        check("!ask follow-up continues", "godot" in " ".join(text_of(x) for x in r2).lower())
 
     # 2. search
     if "search" in ONLY:
