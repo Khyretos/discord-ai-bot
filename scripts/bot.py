@@ -3356,6 +3356,8 @@ async def on_ready():
             bot.tree.remove_command(name)
         if not ASK_ENABLED:
             bot.tree.remove_command("ask")
+        if not gamefaq.enabled():
+            bot.tree.remove_command("gamefaq")
         try:
             synced = await bot.tree.sync()
             logger.info(f"Slash commands synced: {[c.name for c in synced]}")
@@ -3492,6 +3494,50 @@ async def ask_cmd(interaction: discord.Interaction, question: str):
         id = starter.id
 
     await run_ask(_Asker(), thread, question)
+
+
+@bot.tree.command(name="gamefaq", description="Ask the Gaming Bible about a game: cheats, guides, release info, with sources")
+@app_commands.describe(question="Your game question, e.g. how do I get 99 lives in Contra on the NES?")
+async def gamefaq_cmd(interaction: discord.Interaction, question: str):
+    channel = interaction.channel
+    if not gamefaq.enabled() or isinstance(channel, discord.Thread) or not (
+        channel.id in gamefaq.ALLOWED_IDS or ask_allowed_in(channel)
+    ):
+        await interaction.response.send_message(
+            "This command doesn't work here. Try it in a normal text channel.", ephemeral=True
+        )
+        return
+    if not user_allowed(interaction.user):
+        await interaction.response.send_message("You can't use the AI here.", ephemeral=True)
+        return
+    if interaction.user.id in _user_busy or rate_limited(interaction.user.id):
+        await interaction.response.send_message(
+            "One question at a time, and at most a few a minute. Try again shortly.",
+            ephemeral=True,
+        )
+        return
+    question = question.strip()[:1800]
+    await interaction.response.send_message(
+        f"🎮 **{interaction.user.display_name}** asked: {question}",
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    starter = await interaction.original_response()
+    try:
+        thread = await starter.create_thread(
+            name=thread_title(gamefaq.THREAD_PREFIX, question), auto_archive_duration=1440
+        )
+    except discord.HTTPException as e:
+        logger.warning(f"/gamefaq: could not create a thread: {e}")
+        await interaction.followup.send("I couldn't open a thread here.", ephemeral=True)
+        return
+
+    class _Asker:  # run_gamefaq needs a message-like object
+        author = interaction.user
+        content = question
+        attachments: list = []
+        id = starter.id
+
+    await run_gamefaq(_Asker(), thread, question)
 
 
 @bot.tree.command(
