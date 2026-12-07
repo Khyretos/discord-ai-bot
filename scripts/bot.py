@@ -2642,11 +2642,35 @@ def is_gamefaq_thread(channel) -> bool:
 async def run_gamefaq(message: discord.Message, thread: discord.Thread, question: str):
     _user_busy.add(message.author.id)
     try:
-        await gamefaq.run(thread, question, chat_completion, web_search)
+        mem = await gamefaq.run(thread, question, chat_completion, web_search)
+        if mem:
+            # Follow-ups in the thread continue from this answer, like an !ask thread.
+            conv_store.add_message(thread.id, "user", mem["question"], tokens=count_tokens(mem["question"]))
+            conv_store.add_message(thread.id, "assistant", mem["assistant"], tokens=count_tokens(mem["assistant"]))
     except Exception as e:
         logger.error(f"gamefaq failed: {e}", exc_info=True)
         try:
             await thread.send("Something went wrong while looking that up. Try again in a moment.")
+        except Exception:
+            pass
+    finally:
+        _user_busy.discard(message.author.id)
+
+
+async def run_gamefaq_followup(message: discord.Message, thread: discord.Thread, text: str):
+    """A plain message in a 🎮 thread: continue the conversation like an !ask thread,
+    starting from the stored Gaming Bible answer."""
+    _user_busy.add(message.author.id)
+    try:
+        title = thread.name[len(gamefaq.THREAD_PREFIX):].strip()
+        await answer_in_ai_thread(
+            message, thread, "chat", allow_tools=True, prompt_override=text,
+            extra_system=gamefaq.FOLLOWUP_SYSTEM.format(title=title),
+        )
+    except Exception as e:
+        logger.error(f"gamefaq follow-up failed: {e}", exc_info=True)
+        try:
+            await thread.send("Something went wrong while answering. Try again in a moment.")
         except Exception:
             pass
     finally:
@@ -2663,12 +2687,18 @@ async def route_gamefaq_message(message: discord.Message) -> bool:
     channel = message.channel
     question = gamefaq.strip_prefix(message.content)
     if is_gamefaq_thread(channel):
-        text = question if question is not None else (message.content or "").strip()
-        if not text:
+        if gamefaq.addressed_to_others(message, bot.user):
+            return True  # people talking to each other in the thread
+        if question is not None:
+            # "!gamefaq ..." in the thread: a new full lookup, the game kept in view.
+            if question and await ask_gate(message):
+                await run_gamefaq(message, channel, f"{question} (about: {channel.name[2:]})")
+            return True
+        text = re.sub(rf"<@!?{bot.user.id}>", "", message.content or "").strip()
+        if not text and not message.attachments:
             return True
         if await ask_gate(message):
-            # Keep the game in view: the thread name holds the first question.
-            await run_gamefaq(message, channel, f"{text} (about: {channel.name[2:]})")
+            await run_gamefaq_followup(message, channel, text)
         return True
     if question is None:
         return False

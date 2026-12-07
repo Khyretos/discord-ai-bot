@@ -625,7 +625,7 @@ def web_overview_page(info: dict, reason: str, cover: str = "") -> discord.Embed
     return e
 
 
-async def run_web(thread, status, step, question: str, q: dict, reason: str, chat, web) -> None:
+async def run_web(thread, status, step, question: str, q: dict, reason: str, chat, web) -> Optional[dict]:
     name = q["game"]
     years = asked_years(question)
     if years and not any(str(y) in name for y in years):
@@ -705,6 +705,43 @@ async def run_web(thread, status, step, question: str, q: dict, reason: str, cha
         await status.delete()
     except discord.HTTPException:
         pass
+    return memory(info["title"], question, answer, refs, ctx, web_only=True)
+
+
+def memory(title: str, question: str, answer: str, refs: List[str], ctx: List[str], web_only: bool = False) -> dict:
+    """What a 🎮 thread keeps for follow-ups: the answer, its numbered sources and the
+    source passages it was written from (trimmed), so the bot can elaborate later."""
+    passages = clip("\n\n".join(ctx), 6000)
+    note = "not in the Gaming Bible, answered from the web" if web_only else "from the Gaming Bible"
+    return {
+        "title": title,
+        "question": question,
+        "answer": answer,
+        "assistant": (f"[Gaming Bible answer about {title}, {note}]\n{answer}\n\nSources:\n" + "\n".join(refs)
+                      + f"\n\nSource passages:\n{passages}"),
+    }
+
+
+FOLLOWUP_SYSTEM = """This is a 🎮 Gaming Bible thread about {title}. Your first answer in it (with its numbered sources and
+the guide passages it came from) is earlier in this conversation. For follow-ups: elaborate from that answer and those
+passages first and keep their [n] citations; use tools for anything they don't cover. If the message is unclear, ask
+one short question back. When the user wants a brand new full lookup, tell them to start the message with !gamefaq."""
+
+
+def addressed_to_others(message: discord.Message, bot_user) -> bool:
+    """True when a thread message is meant for someone else: it tags people or roles but
+    not the bot, or replies to another person's message."""
+    if bot_user is None:
+        return False
+    tags_bot = any(u.id == bot_user.id for u in message.mentions)
+    if tags_bot:
+        return False
+    if message.mention_everyone or message.role_mentions or any(u.id != bot_user.id for u in message.mentions):
+        return True
+    ref = message.reference.resolved if message.reference else None
+    if isinstance(ref, discord.Message) and ref.author.id != bot_user.id:
+        return True
+    return False
 
 
 class Pager(discord.ui.View):
@@ -804,7 +841,8 @@ Some sources are in another language: translate what you use, and put that langu
 Pictures from an image search are already shown on the next pages (▶): never say there are no pictures, point to them instead."""
 
 
-async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitable[dict]], web) -> None:
+async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitable[dict]], web) -> Optional[dict]:
+    """Answers in the thread. Returns what the thread should remember (see memory)."""
     status = await thread.send(embed=discord.Embed(
         description="🔎 Looking it up in the Gaming Bible… (1/4 finding the game)", color=GREY))
 
@@ -819,8 +857,7 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
     game = pick_game(found.get("games") or [], q.get("platform", ""), question)
     reason = web_only_reason(game, question, q["game"])
     if reason:
-        await run_web(thread, status, step, question, q, reason, chat, web)
-        return
+        return await run_web(thread, status, step, question, q, reason, chat, web)
     await step(f"📖 Found **{game['title']}** ({game.get('year', '?')}). Reading the bible… (2/4 info, cheats, guides)")
     try:
         info = await bible("game_info", {"id": game["id"]})
@@ -926,3 +963,5 @@ async def run(thread: discord.Thread, question: str, chat: Callable[..., Awaitab
         await status.delete()
     except discord.HTTPException:
         pass
+    year = (info.get("first_release") or "")[:4]
+    return memory(info["title"] + (f" ({year})" if year else ""), question, answer, refs, ctx)
