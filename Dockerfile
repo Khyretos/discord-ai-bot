@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # Loquendo AI Discord bot. Hardened: non-root, read-only root, no extra tools.
-ARG PYTHON_IMAGE=python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+ARG PYTHON_IMAGE=python:3.15-slim-bookworm@sha256:498829c717b1e59fc42f0e7865eafe4e04ca0f70a3769d4ae70ba218df54507c
 
 FROM ${PYTHON_IMAGE} AS build
 ARG WITH_ML=0
