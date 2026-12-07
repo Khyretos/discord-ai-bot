@@ -9,6 +9,6 @@ transformers==5.10.1
 torch==2.13.0
 nltk==3.10.4
 sentencepiece==0.2.3
-protobuf==6.33.5
+protobuf==7.36.2
 PyYAML==6.0.3
 gradio==6.16.0
