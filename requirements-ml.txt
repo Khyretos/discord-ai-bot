@@ -10,5 +10,5 @@ torch==2.15.0+cpu
 nltk==3.10.4
 sentencepiece==0.2.3
 protobuf==7.37.0
-PyYAML==6.0.4
+PyYAML==6.0.5
 gradio==6.33.0
