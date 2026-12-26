@@ -1,8 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/banner-dark.png">
-    <img src="docs/branding/banner-light.png" alt="Loquendo AI: Ask in Discord. Get sources." width="100%">
-  </picture>
+  <img src="docs/branding/banner.png" alt="Loquendo AI: Ask your question in Discord. Get an answer with sources." width="100%">
 </p>
 
 Loquendo AI is an AI chat inside Discord that runs on our own models. It searches the web, shows its sources and summarises documents.
