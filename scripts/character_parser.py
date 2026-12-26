@@ -125,7 +125,7 @@ def extract_character_card(image_bytes: bytes) -> Dict[str, Any]:
     parsed = try_parse_json(chunk_data)
     if parsed:
         logger.info("Successfully parsed JSON directly")
-        return parsed
+        return flatten_card(parsed)
 
     # Try base64 decode
     try:
@@ -140,12 +140,29 @@ def extract_character_card(image_bytes: bytes) -> Dict[str, Any]:
         parsed = try_parse_json(decoded)
         if parsed:
             logger.info("Successfully parsed after base64 decode")
-            return parsed
+            return flatten_card(parsed)
     except Exception as e:
         logger.warning(f"Base64 decode failed: {e}")
 
     logger.warning("All parsing attempts failed")
     return {}
+
+
+def flatten_card(card: Dict[str, Any]) -> Dict[str, Any]:
+    """Bring a V2/V3 card's fields (kept under "data") to the top level.
+
+    SillyTavern writes the fields twice (top level and "data"), but other tools
+    write V2/V3 cards with only "data", and the bot reads the top level. Values
+    in "data" win; a top-level value stays where "data" leaves it empty.
+    """
+    data = card.get("data")
+    if not isinstance(data, dict):
+        return card
+    flat = {k: v for k, v in card.items() if k != "data"}
+    for key, value in data.items():
+        if value not in ("", None, [], {}) or key not in flat:
+            flat[key] = value
+    return flat
 
 
 def build_roleplay_system_prompt(char_data: Dict[str, Any]) -> str:
