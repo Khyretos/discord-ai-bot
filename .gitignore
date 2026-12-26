@@ -8,7 +8,8 @@ scripts/__pycache__
 scripts/models/*
 scripts/nltk_data
 scripts/databases/*
-models/*.worktrees/
+models/*
+.worktrees/
 .env
 scripts/bot.log*
 *.db
